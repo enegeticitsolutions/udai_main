@@ -8,12 +8,17 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, "..");
 const defaultAllowedOrigins = [
+  "https://pms.udairehab.org",
+  "https://udairehab.org",
+  "https://www.udairehab.org",
+  "https://dev.udairehab.org",
   "https://pms.datamoshtechnologies.com",
   "https://udai.datamoshtechnologies.com",
   "https://udaiapi.datamoshtechnologies.com",
   "https://admin.udairehab.org",
-  "https://udairehab.org",
   "https://udai-main.onrender.com",
+  "https://datamoshtechnologies.com",
+  "https://www.datamoshtechnologies.com",
 ];
 
 const allowedOrigins = new Set(

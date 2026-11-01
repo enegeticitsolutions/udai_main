@@ -1179,6 +1179,9 @@ export async function lookupPmsChildSchedule(db: any, rawPhoneInput: string): Pr
 
   // 2. Query PMS Admin Endpoints (local and production) to ensure live sync with Admin Panel
   const pmsApiUrls = [
+    "http://127.0.0.1:5010/api/schedules",
+    "http://localhost:5010/api/schedules",
+    "https://pms.udairehab.org/api/schedules",
     "http://127.0.0.1:5003/api/schedules",
     "http://localhost:5003/api/schedules",
     "https://pms.datamoshtechnologies.com/api/schedules",

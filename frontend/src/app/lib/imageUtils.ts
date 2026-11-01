@@ -17,7 +17,7 @@ const getPublicUploadBase = () => {
     (import.meta.env.VITE_PUBLIC_UPLOAD_BASE_URL as string) ??
     (import.meta.env.VITE_PUBLIC_API_BASE_URL as string) ??
     (import.meta.env.VITE_BASE_URL as string);
-  return envUrl?.replace(/\/$/, "") ?? "https://udaiapi.datamoshtechnologies.com";
+  return envUrl?.replace(/\/$/, "") ?? "https://udairehab.org";
 };
 
 export function getImageUrl(path?: string | null): string {

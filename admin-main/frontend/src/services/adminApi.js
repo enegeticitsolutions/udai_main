@@ -39,7 +39,7 @@ const getPublicUploadBase = () => {
   }
 
   const envUrl = import.meta.env.VITE_PUBLIC_UPLOAD_BASE_URL ?? import.meta.env.VITE_PUBLIC_API_BASE_URL ?? import.meta.env.VITE_BASE_URL;
-  return envUrl?.replace(/\/$/, "") ?? "https://udaiapi.datamoshtechnologies.com";
+  return envUrl?.replace(/\/$/, "") ?? "https://udairehab.org";
 };
 
 const API_BASE = getAdminApiBase();
