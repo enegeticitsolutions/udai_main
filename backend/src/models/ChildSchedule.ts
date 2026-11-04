@@ -14,6 +14,7 @@ export interface IRecurringSlot {
   serviceId?: string;
   session_name?: string;
   sessionName?: string;
+  department?: string;
   therapist_id?: string;
   therapistId?: string;
   therapist_name?: string;
@@ -60,6 +61,7 @@ const RecurringSlotSchema = new Schema<IRecurringSlot>(
     serviceId: { type: String, trim: true },
     session_name: { type: String, trim: true },
     sessionName: { type: String, trim: true },
+    department: { type: String, trim: true },
     therapist_id: { type: String, trim: true },
     therapistId: { type: String, trim: true },
     therapist_name: { type: String, trim: true },

@@ -139,6 +139,24 @@ export const CLINIC_THERAPISTS_ROSTER = [
     role: "Occupational Therapist",
   },
   {
+    therapistName: "Ms. Nikki Bhati",
+    department: "Occupational Therapy",
+    departments: ["Occupational Therapy", "OT"],
+    role: "Occupational Therapist",
+  },
+  {
+    therapistName: "Ms. Komal",
+    department: "Special Education",
+    departments: ["Special Education", "Special Educator"],
+    role: "Special Educator",
+  },
+  {
+    therapistName: "Mr. Shivam",
+    department: "Physical Education / Physiotherapy",
+    departments: ["Physical Education / Physiotherapy", "Physical Therapy", "Physiotherapy"],
+    role: "Physical Educator / Physiotherapist",
+  },
+  {
     therapistName: "Ms. Divya",
     department: "Physiotherapy",
     departments: ["Physiotherapy"],

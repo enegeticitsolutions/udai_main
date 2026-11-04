@@ -22,6 +22,7 @@ const RecurringSlotSchema = new Schema({
     serviceId: { type: String, trim: true },
     session_name: { type: String, trim: true },
     sessionName: { type: String, trim: true },
+    department: { type: String, trim: true },
     therapist_id: { type: String, trim: true },
     therapistId: { type: String, trim: true },
     therapist_name: { type: String, trim: true },

@@ -21,6 +21,7 @@ import {
   isTherapistScheduledWorking,
 } from "./AvailabilityManagerPage";
 import TherapistShiftModal from "./TherapistShiftModal";
+import SlotAssignmentModal from "./SlotAssignmentModal";
 
 const DAYS_OF_WEEK = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -37,11 +38,21 @@ const DAY_NAME_TO_INDEX = {
 // Sourced dynamically from Availability Manager official roster
 export const THERAPISTS = CLINIC_THERAPISTS_ROSTER.map((t) => t.therapistName);
 
+export const DEPARTMENT_OPTIONS = [
+  "Occupational Therapy",
+  "Special Education",
+  "Physical Education / Physiotherapy",
+  "Speech Therapy",
+  "Counselling",
+  "Remedial & Academic Support",
+];
+
 export const THERAPY_TYPES = [
   "Occupational Therapy",
   "Speech Therapy",
   "Physiotherapy",
   "Physical Therapy",
+  "Physical Education / Physiotherapy",
   "Special Education",
   "Special Educator",
   "Child and Parental Counselling",
@@ -59,9 +70,20 @@ export const THERAPIST_DEFAULT_DISCIPLINE = CLINIC_THERAPISTS_ROSTER.reduce((acc
 }, {});
 
 export function getDefaultDiscipline(therapistId, dynamicTherapists = []) {
-  if (!therapistId) return THERAPY_TYPES[0];
+  if (!therapistId) return "Occupational Therapy";
   const tClean = therapistId.trim().toLowerCase();
 
+  // 1. Direct therapist name mappings
+  if (tClean.includes("komal")) return "Special Education";
+  if (tClean.includes("shivam")) return "Physical Education / Physiotherapy";
+  if (tClean.includes("nikki")) return "Occupational Therapy";
+  if (tClean.includes("sakshi") || tClean.includes("atal")) return "Speech Therapy";
+  if (tClean.includes("tanu")) return "Counselling";
+  if (tClean.includes("durgesh") || tClean.includes("divya")) return "Physical Education / Physiotherapy";
+  if (tClean.includes("sonia") || tClean.includes("shobha") || tClean.includes("ranjana") || tClean.includes("promila")) return "Special Education";
+  if (tClean.includes("harsimran") || tClean.includes("anamika")) return "Occupational Therapy";
+
+  // 2. Check dynamic therapists loaded from database
   if (Array.isArray(dynamicTherapists) && dynamicTherapists.length > 0) {
     const found = dynamicTherapists.find((t) => {
       const n = (t.name || t.therapistName || "").toLowerCase();
@@ -71,17 +93,29 @@ export function getDefaultDiscipline(therapistId, dynamicTherapists = []) {
       const d = found.department.toLowerCase();
       if (d.includes("ot") || d.includes("occupational")) return "Occupational Therapy";
       if (d.includes("speech")) return "Speech Therapy";
-      if (d.includes("physio") || d.includes("physical")) return "Physiotherapy";
+      if (d.includes("physio") || d.includes("physical")) return "Physical Education / Physiotherapy";
       if (d.includes("special") || d.includes("educat")) return "Special Education";
-      if (d.includes("counsel") || d.includes("parental")) return "Child and Parental Counselling";
+      if (d.includes("counsel") || d.includes("parental")) return "Counselling";
+      if (d.includes("academic") || d.includes("remedial")) return "Remedial & Academic Support";
       return found.department;
     }
   }
 
+  // 3. Fallback to roster
   const match = Object.entries(THERAPIST_DEFAULT_DISCIPLINE).find(([t]) =>
     t.toLowerCase() === tClean || tClean.includes(t.toLowerCase()) || t.toLowerCase().includes(tClean)
   );
-  return match ? match[1] : THERAPY_TYPES[0];
+  if (match) {
+    const m = match[1].toLowerCase();
+    if (m.includes("ot") || m.includes("occupational")) return "Occupational Therapy";
+    if (m.includes("speech")) return "Speech Therapy";
+    if (m.includes("physio") || m.includes("physical")) return "Physical Education / Physiotherapy";
+    if (m.includes("special") || m.includes("educat")) return "Special Education";
+    if (m.includes("counsel") || m.includes("parental")) return "Counselling";
+    return match[1];
+  }
+
+  return "Occupational Therapy";
 }
 
 export function getTherapyStyle(therapyName = "") {
@@ -94,7 +128,7 @@ export function getTherapyStyle(therapyName = "") {
       tagBg: "#d1fae5",
       tagText: "#047857",
       icon: "🧘",
-      label: "OT",
+      label: "Occupational Therapy",
     };
   }
   if (t.includes("speech")) {
@@ -105,7 +139,7 @@ export function getTherapyStyle(therapyName = "") {
       tagBg: "#ede9fe",
       tagText: "#6d28d9",
       icon: "🗣️",
-      label: "Speech",
+      label: "Speech Therapy",
     };
   }
   if (t.includes("physio") || t.includes("physical")) {
@@ -116,10 +150,10 @@ export function getTherapyStyle(therapyName = "") {
       tagBg: "#dbeafe",
       tagText: "#1d4ed8",
       icon: "🏃",
-      label: "Physio",
+      label: "Physical Education",
     };
   }
-  if (t.includes("special") || t.includes("academic") || t.includes("remedial")) {
+  if (t.includes("special") || t.includes("educat")) {
     return {
       bg: "#fffbeb",
       border: "#fde68a",
@@ -127,7 +161,7 @@ export function getTherapyStyle(therapyName = "") {
       tagBg: "#fef3c7",
       tagText: "#b45309",
       icon: "📚",
-      label: "Special Ed",
+      label: "Special Education",
     };
   }
   if (t.includes("counsel") || t.includes("parental")) {
@@ -141,6 +175,17 @@ export function getTherapyStyle(therapyName = "") {
       label: "Counselling",
     };
   }
+  if (t.includes("academic") || t.includes("remedial")) {
+    return {
+      bg: "#f8fafc",
+      border: "#cbd5e1",
+      text: "#334155",
+      tagBg: "#f1f5f9",
+      tagText: "#475569",
+      icon: "📖",
+      label: "Remedial & Academic Support",
+    };
+  }
   return {
     bg: "#f8fafc",
     border: "#e2e8f0",
@@ -148,7 +193,7 @@ export function getTherapyStyle(therapyName = "") {
     tagBg: "#f1f5f9",
     tagText: "#475569",
     icon: "🩺",
-    label: "Therapy",
+    label: therapyName || "Clinical",
   };
 }
 
@@ -468,18 +513,33 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
   const [showRosterModal, setShowRosterModal] = useState(false);
   const [rosterTherapist, setRosterTherapist] = useState(THERAPISTS[0]);
 
+  // Slot Assignment / Edit Modal with explicit linked Therapist & Department Dropdowns
+  const [slotAssignmentModal, setSlotAssignmentModal] = useState(null);
+
   const openSessionModal = (schedule) => {
     const rawSlots = schedule.recurring_slots || schedule.sessions || [];
     const scheduleType = schedule.slot_type || schedule.slotType || "OTA";
-    const normalized = rawSlots.map((s) => ({
-      day_of_week: s.day_of_week || s.dayOfWeek || "Monday",
-      start_time: s.start_time || s.startTime || "10:00",
-      end_time: s.end_time || s.endTime || calculateEndTime(s.start_time || s.startTime || "10:00"),
-      therapy_name: s.therapy_name || s.therapy_type || s.sessionName || schedule.therapy_type || getDefaultDiscipline(s.therapist_id || schedule.therapist_id),
-      therapist_id: s.therapist_id || s.therapistId || schedule.therapist_id || THERAPISTS[0],
-      slot_type: s.slot_type || s.slotType || scheduleType,
-    }));
+    const normalized = rawSlots.map((s) => {
+      const sTherapist = s.therapist_id || s.therapistId || schedule.therapist_id || THERAPISTS[0];
+      const sDept = s.department || s.therapy_name || s.therapy_type || s.sessionName || schedule.therapy_type || getDefaultDiscipline(sTherapist, liveTherapists);
+      return {
+        day_of_week: s.day_of_week || s.dayOfWeek || "Monday",
+        start_time: s.start_time || s.startTime || "10:00",
+        end_time: s.end_time || s.endTime || calculateEndTime(s.start_time || s.startTime || "10:00"),
+        department: sDept,
+        therapy_name: sDept,
+        therapy_type: sDept,
+        session_name: sDept,
+        sessionName: sDept,
+        serviceId: sDept,
+        therapist_id: sTherapist,
+        therapistId: sTherapist,
+        therapist_name: sTherapist,
+        slot_type: s.slot_type || s.slotType || scheduleType,
+      };
+    });
     const initialTherapist = normalized[0]?.therapist_id || schedule.therapist_id || THERAPISTS[0];
+    const initialDept = normalized[0]?.department || schedule.therapy_type || getDefaultDiscipline(initialTherapist, liveTherapists);
     setSessionModal({
       schedule,
       slots: normalized.length > 0 ? normalized : [
@@ -487,15 +547,22 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
           day_of_week: "Monday",
           start_time: "10:00",
           end_time: "10:45",
-          therapy_name: schedule.therapy_type || getDefaultDiscipline(initialTherapist),
+          department: initialDept,
+          therapy_name: initialDept,
+          therapy_type: initialDept,
+          session_name: initialDept,
+          sessionName: initialDept,
+          serviceId: initialDept,
           therapist_id: initialTherapist,
+          therapistId: initialTherapist,
+          therapist_name: initialTherapist,
           slot_type: scheduleType,
         },
       ],
     });
     setModalTab("picker");
     setModalPickerTherapist(initialTherapist);
-    setModalPickerTherapy(getDefaultDiscipline(initialTherapist));
+    setModalPickerTherapy(initialDept);
     setMatrixSlotType(scheduleType);
   };
 
@@ -753,7 +820,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
         return;
       }
       const targetTherapist = therapist || modalPickerTherapist || THERAPISTS[0];
-      const targetTherapy = therapy || modalPickerTherapy || getDefaultDiscipline(targetTherapist);
+      const targetTherapy = therapy || modalPickerTherapy || getDefaultDiscipline(targetTherapist, liveTherapists);
       const targetSlotType = slotType || matrixSlotType || sessionModal.schedule?.slot_type || "OTA";
 
       const newSlot = createDefaultSlot(
@@ -804,7 +871,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
         return;
       }
       const targetTherapist = therapist || THERAPISTS[0];
-      const targetTherapy = therapy || getDefaultDiscipline(targetTherapist);
+      const targetTherapy = therapy || getDefaultDiscipline(targetTherapist, liveTherapists);
       const targetSlotType = slotType || matrixSlotType || schedule.slot_type || "OTA";
 
       const newSlot = createDefaultSlot(
@@ -821,17 +888,185 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
 
   // Render Visual Weekly Availability Matrix for any therapist & child
   const renderWeeklyAvailabilityGrid = ({
-  therapistId,
-  discipline,
-  onTherapistChange,
-  onDisciplineChange,
-  currentSlots,
-  onToggleSlot,
-  excludeScheduleId,
-  childName,
-}) => {
-  const stats = getTherapistWeekStats(therapistId, excludeScheduleId);
-  const occupiedMap = stats.occupiedMap;
+    therapistId,
+    discipline,
+    onTherapistChange,
+    onDisciplineChange,
+    currentSlots,
+    onToggleSlot,
+    excludeScheduleId,
+    childName,
+    schedule = null,
+    isModal = false,
+    isReadOnly = false,
+  }) => {
+    const stats = getTherapistWeekStats(therapistId, excludeScheduleId);
+    const occupiedMap = stats.occupiedMap;
+
+    const openSlotModalForNew = (day, time, tId, sType) => {
+      if (isReadOnly) {
+        if (onToggleSlot) onToggleSlot(day, time);
+        return;
+      }
+      const child = childName || schedule?.child_name || sessionModal?.schedule?.child_name || "Child";
+      const defDept = getDefaultDiscipline(tId, liveTherapists);
+      setSlotAssignmentModal({
+        isOpen: true,
+        mode: "create",
+        day,
+        time,
+        initialTherapist: tId,
+        initialDepartment: defDept,
+        initialSlotType: sType || matrixSlotType || "OTA",
+        childName: child,
+        excludeScheduleId,
+        onSave: async ({ therapist, department, slotType }) => {
+          if (isModal && sessionModal) {
+            if (sessionModal.slots.length >= 25) {
+              alert("Maximum 25 prescribed slots permitted per child.");
+              return;
+            }
+            const newSlot = createDefaultSlot(day, time, department, therapist, slotType, department);
+            setSessionModal((prev) => ({
+              ...prev,
+              slots: [...prev.slots, newSlot],
+            }));
+            showToast(`✓ Slot assigned: ${day} ${time} with ${therapist} (${department}).`);
+          } else if (schedule) {
+            const curSlots = schedule.recurring_slots || schedule.sessions || [];
+            if (curSlots.length >= 25) {
+              alert("Maximum 25 prescribed slots permitted per child.");
+              return;
+            }
+            const newSlot = createDefaultSlot(day, time, department, therapist, slotType, department);
+            await handleSlotsUpdate(schedule, [...curSlots, newSlot]);
+            showToast(`✓ Slot assigned: ${day} ${time} with ${therapist} (${department}) for ${schedule.child_name}.`);
+          } else if (onToggleSlot) {
+            onToggleSlot(day, time, department, therapist, slotType);
+          }
+        },
+      });
+    };
+
+    const openSlotModalForSlot = (slot, day, time, tId, dept) => {
+      if (isReadOnly) return;
+      const child = childName || schedule?.child_name || sessionModal?.schedule?.child_name || "Child";
+      setSlotAssignmentModal({
+        isOpen: true,
+        mode: "edit",
+        day,
+        time,
+        initialTherapist: tId,
+        initialDepartment: dept,
+        initialSlotType: slot.slot_type || slot.slotType || matrixSlotType || "OTA",
+        childName: child,
+        excludeScheduleId,
+        onSave: async ({ therapist, department, slotType }) => {
+          if (isModal && sessionModal) {
+            setSessionModal((prev) => ({
+              ...prev,
+              slots: prev.slots.map((s) => {
+                if ((s.day_of_week === day || s.dayOfWeek === day) && (s.start_time === time || s.startTime === time)) {
+                  return {
+                    ...s,
+                    therapist_id: therapist,
+                    therapistId: therapist,
+                    therapist_name: therapist,
+                    department,
+                    therapy_name: department,
+                    therapy_type: department,
+                    session_name: department,
+                    sessionName: department,
+                    serviceId: department,
+                    slot_type: slotType,
+                    slotType: slotType,
+                  };
+                }
+                return s;
+              }),
+            }));
+            showToast(`✓ Slot updated: ${day} ${time} with ${therapist} (${department}).`);
+          } else if (schedule) {
+            const curSlots = schedule.recurring_slots || schedule.sessions || [];
+            const updated = curSlots.map((s) => {
+              if ((s.day_of_week === day || s.dayOfWeek === day) && (s.start_time === time || s.startTime === time)) {
+                return {
+                  ...s,
+                  therapist_id: therapist,
+                  therapistId: therapist,
+                  therapist_name: therapist,
+                  department,
+                  therapy_name: department,
+                  therapy_type: department,
+                  session_name: department,
+                  sessionName: department,
+                  serviceId: department,
+                  slot_type: slotType,
+                  slotType: slotType,
+                };
+              }
+              return s;
+            });
+            await handleSlotsUpdate(schedule, updated);
+            showToast(`✓ Slot updated: ${day} ${time} with ${therapist} (${department}) for ${schedule.child_name}.`);
+          } else if (onToggleSlot) {
+            onToggleSlot(day, time, dept, tId);
+          }
+        },
+        onDelete: async () => {
+          if (isModal && sessionModal) {
+            setSessionModal((prev) => ({
+              ...prev,
+              slots: prev.slots.filter(
+                (s) => !((s.day_of_week === day || s.dayOfWeek === day) && (s.start_time === time || s.startTime === time))
+              ),
+            }));
+            showToast(`Slot released: ${day} ${time} removed.`);
+          } else if (schedule) {
+            const curSlots = schedule.recurring_slots || schedule.sessions || [];
+            const filtered = curSlots.filter(
+              (s) => !((s.day_of_week === day || s.dayOfWeek === day) && (s.start_time === time || s.startTime === time))
+            );
+            await handleSlotsUpdate(schedule, filtered);
+            showToast(`Slot released: ${day} ${time} removed from ${schedule.child_name}'s routine.`);
+          } else if (onToggleSlot) {
+            onToggleSlot(day, time, dept, tId);
+          }
+        },
+      });
+    };
+
+    const handleQuickRemoveSlot = async (slot, day, time, tId, dept) => {
+      const child = childName || schedule?.child_name || sessionModal?.schedule?.child_name || "Child";
+      const confirmed = window.confirm(
+        `⚠️ Remove Prescribed Slot?\n\n` +
+        `Child: ${child}\n` +
+        `Day & Time: ${day} at ${time}\n` +
+        `Therapist: ${tId}\n` +
+        `Department: ${dept}\n\n` +
+        `Are you sure you want to release this slot from routine?`
+      );
+      if (!confirmed) return;
+
+      if (isModal && sessionModal) {
+        setSessionModal((prev) => ({
+          ...prev,
+          slots: prev.slots.filter(
+            (s) => !((s.day_of_week === day || s.dayOfWeek === day) && (s.start_time === time || s.startTime === time))
+          ),
+        }));
+        showToast(`Slot released: ${day} ${time} with ${tId} removed.`);
+      } else if (schedule) {
+        const curSlots = schedule.recurring_slots || schedule.sessions || [];
+        const filtered = curSlots.filter(
+          (s) => !((s.day_of_week === day || s.dayOfWeek === day) && (s.start_time === time || s.startTime === time))
+        );
+        await handleSlotsUpdate(schedule, filtered);
+        showToast(`Slot released: ${day} ${time} with ${tId} removed from ${schedule.child_name}'s routine.`);
+      } else if (onToggleSlot) {
+        onToggleSlot(day, time, dept, tId);
+      }
+    };
 
   return (
     <div style={{ background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 12, padding: 16 }}>
@@ -1256,7 +1491,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
 
                     if (childSlot) {
                       const slotTherapist = childSlot.therapist_id || childSlot.therapistId || therapistId || "Therapist";
-                      const slotTherapy = childSlot.therapy_name || childSlot.therapy_type || discipline || "Therapy";
+                      const slotTherapy = childSlot.department || childSlot.therapy_name || childSlot.therapy_type || discipline || "Occupational Therapy";
                       const isSameTherapist = String(slotTherapist).toLowerCase().includes(String(therapistId).toLowerCase()) ||
                         String(therapistId).toLowerCase().includes(String(slotTherapist).toLowerCase());
                       const childOccName = getOccupiedChildName(occupiedBy);
@@ -1268,11 +1503,11 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                           <button
                             type="button"
                             className="selected-slot-chip"
-                            onClick={() => onToggleSlot(day, time, slotTherapy, slotTherapist, matrixSlotType)}
+                            onClick={() => openSlotModalForSlot(childSlot, day, time, slotTherapist, slotTherapy)}
                             title={
                               isConflictWithOther
-                                ? `Collision: Also booked for "${childOccName}". Click to release.`
-                                : `Prescribed Slot for ${childName || "Child"}: ${day} at ${time} with ${slotTherapist} (${slotTherapy}). Click to release/remove.`
+                                ? `Collision: Also booked for "${childOccName}". Click to edit or release.`
+                                : `Prescribed Slot for ${childName || "Child"}: ${day} at ${time} — ${slotTherapist} • ${slotTherapy} (${isSchool ? "School Hold" : "OTA"}). Click to edit.`
                             }
                             style={{
                               width: "100%",
@@ -1308,40 +1543,41 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                               alignItems: "center",
                               justifyContent: "center",
                               cursor: "pointer",
-                              lineHeight: 1.15,
+                              lineHeight: 1.2,
+                              position: "relative",
                             }}
                           >
-                            <div style={{ display: "flex", alignItems: "center", gap: 3, fontWeight: 800 }}>
-                              <span>{isSchool ? "🏫" : "✓"}</span>
-                              <span>{time}</span>
-                              <span style={{ fontSize: 10, color: "var(--danger, #ef4444)", marginLeft: 2 }}>✕</span>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 3, fontWeight: 800 }}>
+                              <span>{isSchool ? "🏫" : "✓"} {time}</span>
+                              <span
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleQuickRemoveSlot(childSlot, day, time, slotTherapist, slotTherapy);
+                                }}
+                                style={{ fontSize: 11, color: "var(--danger, #ef4444)", marginLeft: 2, padding: "0 2px", cursor: "pointer" }}
+                                title="Release slot from routine"
+                              >
+                                ✕
+                              </span>
                             </div>
                             <div
                               style={{
                                 fontSize: 9.5,
                                 fontWeight: 800,
                                 marginTop: 2,
-                                maxWidth: 95,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
+                                width: "100%",
+                                textAlign: "center",
+                                whiteSpace: "normal",
+                                wordBreak: "break-word",
+                                lineHeight: 1.25,
                                 color: isSameTherapist ? "var(--text, #1e293b)" : "#6b21a8",
                               }}
                             >
-                              {slotTherapist} {!isSameTherapist && "⚡"}
-                            </div>
-                            <div
-                              style={{
-                                fontSize: 8.5,
-                                fontWeight: 600,
-                                opacity: 0.85,
-                                maxWidth: 95,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
-                              {slotTherapy.split(" ")[0]}
+                              <span>{slotTherapist}</span>
+                              <span style={{ margin: "0 3px", opacity: 0.65 }}>•</span>
+                              <span style={{ fontWeight: 600, color: isSameTherapist ? "var(--accent, #0284c7)" : "#7e22ce" }}>
+                                {slotTherapy}
+                              </span>
                             </div>
                           </button>
                         </td>
@@ -1456,7 +1692,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                             onClick={async () => {
                               if (isSchool) {
                                 if (confirm(`🏫 Slot is currently held for School (${occName}).\nWhatsApp users CANNOT see or book this slot.\n\nDo you want to assign ${childName || "this child"} to this slot?`)) {
-                                  onToggleSlot(day, time, discipline, therapistId, "School");
+                                  openSlotModalForNew(day, time, therapistId, "School");
                                 }
                               } else {
                                 const targetSched = schedules.find((s) => String(s.id || s._id) === String(occupiedBy.schedule_id));
@@ -1491,8 +1727,8 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                         <button
                           type="button"
                           className="availability-slot-btn"
-                          onClick={() => onToggleSlot(day, time, discipline, therapistId, matrixSlotType)}
-                          title={`Click to add ${day} ${time} as ${matrixSlotType === "School" ? "School Hold (Hidden from WA)" : "OTA (Open to all)"}`}
+                          onClick={() => openSlotModalForNew(day, time, therapistId, matrixSlotType)}
+                          title={`Click to assign ${day} ${time} as ${matrixSlotType === "School" ? "School Hold (Hidden from WA)" : "OTA (Open to all)"}`}
                           style={{
                             borderColor: matrixSlotType === "School" ? "#f59e0b" : undefined,
                             color: matrixSlotType === "School" ? "#b45309" : undefined,
@@ -1521,37 +1757,49 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
           </span>
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", minHeight: 32, alignItems: "center" }}>
-          {(currentSlots || []).map((s, idx) => (
-            <div
-              key={idx}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                background: "var(--surface-2)",
-                border: "1px solid var(--accent)",
-                padding: "3px 8px",
-                borderRadius: 8,
-                fontSize: 11.5,
-                fontWeight: 600,
-              }}
-            >
-              <strong style={{ color: "var(--accent)" }}>{(s.day_of_week || s.dayOfWeek || "Mon").slice(0, 3)}</strong>
-              <span>{s.start_time || s.startTime}</span>
-              <span style={{ color: "var(--muted)" }}>•</span>
-              <span>{(s.therapy_name || s.therapy_type || "Therapy").split(" ")[0]}</span>
-              <span style={{ color: "var(--muted)" }}>•</span>
-              <span style={{ color: "var(--text)" }}>{s.therapist_id || s.therapistId}</span>
-              <button
-                type="button"
-                onClick={() => onToggleSlot(s.day_of_week || s.dayOfWeek, s.start_time || s.startTime, s.therapy_name, s.therapist_id)}
-                style={{ border: "none", background: "none", color: "var(--danger)", cursor: "pointer", padding: "0 2px", fontSize: 11 }}
-                title="Remove slot"
+          {(currentSlots || []).map((s, idx) => {
+            const slotDept = s.department || s.therapy_name || s.therapy_type || getDefaultDiscipline(s.therapist_id || s.therapistId, liveTherapists);
+            const slotTherapist = s.therapist_id || s.therapistId || "Therapist";
+            const slotDay = (s.day_of_week || s.dayOfWeek || "Mon").slice(0, 3);
+            const slotTime = s.start_time || s.startTime;
+            return (
+              <div
+                key={idx}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--accent)",
+                  padding: "3px 8px",
+                  borderRadius: 8,
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+                onClick={() => openSlotModalForSlot(s, s.day_of_week || s.dayOfWeek, slotTime, slotTherapist, slotDept)}
+                title="Click to edit slot"
               >
-                ✕
-              </button>
-            </div>
-          ))}
+                <strong style={{ color: "var(--accent)" }}>{slotDay}</strong>
+                <span>{slotTime}</span>
+                <span style={{ color: "var(--muted)" }}>•</span>
+                <span style={{ color: "var(--text)" }}>{slotTherapist}</span>
+                <span style={{ color: "var(--muted)" }}>•</span>
+                <span style={{ color: "var(--accent)", fontWeight: 700 }}>{slotDept}</span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleQuickRemoveSlot(s, s.day_of_week || s.dayOfWeek, slotTime, slotTherapist, slotDept);
+                  }}
+                  style={{ border: "none", background: "none", color: "var(--danger)", cursor: "pointer", padding: "0 2px", fontSize: 11 }}
+                  title="Remove slot"
+                >
+                  ✕
+                </button>
+              </div>
+            );
+          })}
           {(!currentSlots || currentSlots.length === 0) && (
             <span style={{ fontSize: 12, color: "var(--muted)" }}>No sessions added yet. Click any green button in the calendar above to assign!</span>
           )}
@@ -1562,15 +1810,35 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
 };
 
 // Helper to get default clinical slot
-const createDefaultSlot = (day = "Monday", time = "10:00", therapy = THERAPY_TYPES[0], therapist = THERAPISTS[0], slotType = "OTA") => ({
-  day_of_week: day,
-  start_time: time,
-  end_time: calculateEndTime(time),
-  therapy_name: therapy,
-  therapist_id: therapist,
-  slot_type: slotType,
-  slotType: slotType,
-});
+const createDefaultSlot = (
+  day = "Monday",
+  time = "10:00",
+  therapy = "Occupational Therapy",
+  therapist = THERAPISTS[0],
+  slotType = "OTA",
+  department = null
+) => {
+  const chosenDept = department || therapy || "Occupational Therapy";
+  return {
+    day_of_week: day,
+    dayOfWeek: day,
+    start_time: time,
+    startTime: time,
+    end_time: calculateEndTime(time),
+    endTime: calculateEndTime(time),
+    department: chosenDept,
+    therapy_name: chosenDept,
+    therapy_type: chosenDept,
+    session_name: chosenDept,
+    sessionName: chosenDept,
+    serviceId: chosenDept,
+    therapist_id: therapist,
+    therapistId: therapist,
+    therapist_name: therapist,
+    slot_type: slotType,
+    slotType: slotType,
+  };
+};
 
 // Helper: find first actually available free slot for a therapist avoiding collisions
 const findFirstAvailableSlot = (therapist, therapy, currentSlots = [], excludeScheduleId, slotType = "OTA") => {
@@ -1645,6 +1913,17 @@ const handleSlotFieldChange = (schedule, slotIndex, subField, subVal) => {
   if (subField === "start_time") {
     target.end_time = calculateEndTime(subVal);
   }
+  if (subField === "therapist_id") {
+    const autoDept = getDefaultDiscipline(subVal, liveTherapists);
+    target.department = autoDept;
+    target.therapy_name = autoDept;
+    target.therapy_type = autoDept;
+  }
+  if (subField === "therapy_name" || subField === "department") {
+    target.department = subVal;
+    target.therapy_name = subVal;
+    target.therapy_type = subVal;
+  }
   currentSlots[slotIndex] = target;
   handleSlotsUpdate(schedule, currentSlots);
 };
@@ -1664,9 +1943,10 @@ const handleAddSlotInModal = (therapyPreset) => {
     THERAPISTS[0];
   const therapy =
     therapyPreset ||
+    lastSlot?.department ||
     lastSlot?.therapy_name ||
     sessionModal.schedule?.therapy_type ||
-    getDefaultDiscipline(therapist);
+    getDefaultDiscipline(therapist, liveTherapists);
 
   const sType = sessionModal.schedule?.slot_type || lastSlot?.slot_type || "OTA";
   const newSlot = findFirstAvailableSlot(
@@ -1698,6 +1978,17 @@ const handleModalSlotFieldChange = (slotIndex, subField, subVal) => {
   target[subField] = subVal;
   if (subField === "start_time") {
     target.end_time = calculateEndTime(subVal);
+  }
+  if (subField === "therapist_id") {
+    const autoDept = getDefaultDiscipline(subVal, liveTherapists);
+    target.department = autoDept;
+    target.therapy_name = autoDept;
+    target.therapy_type = autoDept;
+  }
+  if (subField === "therapy_name" || subField === "department") {
+    target.department = subVal;
+    target.therapy_name = subVal;
+    target.therapy_type = subVal;
   }
   currentSlots[slotIndex] = target;
   setSessionModal((prev) => ({ ...prev, slots: currentSlots }));
@@ -3538,16 +3829,18 @@ return (
                         {(expandedRowTabs[id] || "picker") === "picker" ? (
                           renderWeeklyAvailabilityGrid({
                             therapistId: expandedRowTherapists[id] || slots[0]?.therapist_id || schedule.therapist_id || THERAPISTS[0],
-                            discipline: getDefaultDiscipline(expandedRowTherapists[id] || slots[0]?.therapist_id || schedule.therapist_id || THERAPISTS[0]),
+                            discipline: getDefaultDiscipline(expandedRowTherapists[id] || slots[0]?.therapist_id || schedule.therapist_id || THERAPISTS[0], liveTherapists),
                             onTherapistChange: (t) => {
                               setExpandedRowTherapists((prev) => ({ ...prev, [id]: t }));
                             },
                             onDisciplineChange: () => { },
                             currentSlots: slots,
-                            onToggleSlot: (day, time, therapy, therapist) =>
-                              handleToggleSlotInRow(schedule, day, time, therapy, therapist),
+                            onToggleSlot: (day, time, therapy, therapist, slotType) =>
+                              handleToggleSlotInRow(schedule, day, time, therapy, therapist, slotType),
                             excludeScheduleId: id,
                             childName: schedule.child_name,
+                            schedule: schedule,
+                            isModal: false,
                           })
                         ) : (
                           <>
@@ -3938,13 +4231,14 @@ return (
                 discipline: modalPickerTherapy,
                 onTherapistChange: (t) => {
                   setModalPickerTherapist(t);
-                  setModalPickerTherapy(getDefaultDiscipline(t));
+                  setModalPickerTherapy(getDefaultDiscipline(t, liveTherapists));
                 },
                 onDisciplineChange: setModalPickerTherapy,
                 currentSlots: sessionModal.slots,
                 onToggleSlot: handleToggleSlotInModal,
                 excludeScheduleId: sessionModal.schedule?.id || sessionModal.schedule?._id,
                 childName: sessionModal.schedule?.child_name,
+                isModal: true,
               })}
             </div>
           ) : (
@@ -4260,7 +4554,7 @@ return (
 
           {renderWeeklyAvailabilityGrid({
             therapistId: rosterTherapist,
-            discipline: getDefaultDiscipline(rosterTherapist),
+            discipline: getDefaultDiscipline(rosterTherapist, liveTherapists),
             onTherapistChange: setRosterTherapist,
             onDisciplineChange: () => { },
             currentSlots: [],
@@ -4269,6 +4563,7 @@ return (
             },
             excludeScheduleId: null,
             childName: "Clinic Master Roster",
+            isReadOnly: true,
           })}
 
           <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 16, borderTop: "1px solid var(--line)", paddingTop: 14 }}>
@@ -4315,6 +4610,27 @@ return (
         onClose={() => setShiftModalTherapist(null)}
         onSave={handleSaveShiftModal}
         onSchedulesUpdated={fetchSchedules}
+      />
+    )}
+
+    {/* Dynamic Slot Assignment / Edit Modal with Linked Therapist & Department Dropdowns */}
+    {slotAssignmentModal && (
+      <SlotAssignmentModal
+        isOpen={Boolean(slotAssignmentModal?.isOpen)}
+        mode={slotAssignmentModal.mode}
+        day={slotAssignmentModal.day}
+        time={slotAssignmentModal.time}
+        initialTherapist={slotAssignmentModal.initialTherapist}
+        initialDepartment={slotAssignmentModal.initialDepartment}
+        initialSlotType={slotAssignmentModal.initialSlotType}
+        childName={slotAssignmentModal.childName}
+        therapistsList={therapistsList}
+        liveTherapists={liveTherapists}
+        onSave={slotAssignmentModal.onSave}
+        onDelete={slotAssignmentModal.onDelete}
+        onClose={() => setSlotAssignmentModal(null)}
+        getTherapistOccupiedSlots={getTherapistOccupiedSlots}
+        excludeScheduleId={slotAssignmentModal.excludeScheduleId}
       />
     )}
   </div>

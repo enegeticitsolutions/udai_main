@@ -80,7 +80,8 @@ function normalizeDoc(doc) {
         const day = s.day_of_week || s.dayOfWeek || "Monday";
         const startTime = s.start_time || s.startTime || "10:00";
         const endTime = s.end_time || s.endTime || calculateEndTime(startTime);
-        const service = s.therapy_name || s.therapy_type || s.session_name || s.sessionName || s.serviceId || rest.therapy_type || "Occupational Therapy";
+        const service = s.department || s.therapy_name || s.therapy_type || s.session_name || s.sessionName || s.serviceId || rest.therapy_type || "Occupational Therapy";
+        const department = s.department || s.therapy_name || s.therapy_type || service;
         const therapist = s.therapist_id || s.therapistId || s.therapist_name || rest.therapist_id || "Ms. Nikki";
         const slotType = s.slot_type || s.slotType || rest.slot_type || rest.slotType || "OTA";
         return {
@@ -90,6 +91,7 @@ function normalizeDoc(doc) {
             startTime: startTime,
             end_time: endTime,
             endTime: endTime,
+            department: department,
             therapy_name: service,
             therapy_type: service,
             session_name: service,
@@ -267,13 +269,15 @@ export async function createSchedule(data) {
         const day = (slot.day_of_week || slot.dayOfWeek || "Monday");
         const startTime = slot.start_time || slot.startTime || "10:00";
         const endTime = slot.end_time || slot.endTime || calculateEndTime(startTime);
-        const service = slot.therapy_name ||
+        const service = slot.department ||
+            slot.therapy_name ||
             slot.therapy_type ||
             slot.session_name ||
             slot.sessionName ||
             slot.serviceId ||
             data.therapy_type ||
             "Occupational Therapy";
+        const department = slot.department || slot.therapy_name || slot.therapy_type || service;
         const therapist = slot.therapist_id ||
             slot.therapistId ||
             slot.therapist_name ||
@@ -286,6 +290,7 @@ export async function createSchedule(data) {
             startTime: startTime,
             end_time: endTime,
             endTime: endTime,
+            department: department,
             therapy_name: service,
             therapy_type: service,
             session_name: service,
@@ -390,13 +395,15 @@ export async function updateSchedule(id, updates) {
                     const day = s.day_of_week || s.dayOfWeek || "Monday";
                     const startTime = s.start_time || s.startTime || "10:00";
                     const endTime = s.end_time || s.endTime || calculateEndTime(startTime);
-                    const service = s.therapy_name ||
+                    const service = s.department ||
+                        s.therapy_name ||
                         s.therapy_type ||
                         s.session_name ||
                         s.sessionName ||
                         s.serviceId ||
                         updates.therapy_type ||
                         "Occupational Therapy";
+                    const department = s.department || s.therapy_name || s.therapy_type || service;
                     const therapist = s.therapist_id ||
                         s.therapistId ||
                         s.therapist_name ||
@@ -409,6 +416,7 @@ export async function updateSchedule(id, updates) {
                         startTime: startTime,
                         end_time: endTime,
                         endTime: endTime,
+                        department: department,
                         therapy_name: service,
                         therapy_type: service,
                         session_name: service,
