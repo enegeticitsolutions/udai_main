@@ -92,7 +92,20 @@ export function getTherapistShiftWindow(therapistName, liveTherapists = []) {
  * Determines whether a therapist has a scheduled working shift on a given calendar day dynamically.
  * Reads admin-saved shift settings from database/state first, eliminating code modifications.
  */
-export function isTherapistScheduledWorking(therapistName, dayIso, dayOfWeek, liveTherapists = []) {
+export function isTherapistScheduledWorking(therapistName, dayIso, dayOfWeek, liveTherapists = [], availabilityRecords = []) {
+  // If calendar date dayIso is provided and availabilityRecords exist, check date-specific override first!
+  if (dayIso && Array.isArray(availabilityRecords) && availabilityRecords.length > 0) {
+    const cleanName = String(therapistName || "").trim().toLowerCase().replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "");
+    const record = availabilityRecords.find((r) => {
+      const rName = String(r.therapistName || "").trim().toLowerCase().replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "");
+      return (rName === cleanName || rName.includes(cleanName) || cleanName.includes(rName)) && r.date === dayIso;
+    });
+
+    if (record) {
+      return record.isAvailable === true;
+    }
+  }
+
   if (dayOfWeek === 0) return false; // Sunday: Clinic closed
 
   const config = getTherapistShiftConfig(therapistName, liveTherapists);
@@ -116,6 +129,26 @@ export function isTherapistScheduledWorking(therapistName, dayIso, dayOfWeek, li
   }
 
   return true;
+}
+
+/**
+ * Checks whether a therapist is available on a specific date, giving precedence
+ * to calendar date overrides from Availability Manager (e.g. Open Special shifts or Leaves).
+ */
+export function isTherapistAvailableOnDate(therapistName, dayIso, dayOfWeek, liveTherapists = [], availabilityRecords = []) {
+  if (dayIso && Array.isArray(availabilityRecords) && availabilityRecords.length > 0) {
+    const cleanName = String(therapistName || "").trim().toLowerCase().replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "");
+    const record = availabilityRecords.find((r) => {
+      const rName = String(r.therapistName || "").trim().toLowerCase().replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "");
+      return (rName === cleanName || rName.includes(cleanName) || cleanName.includes(rName)) && r.date === dayIso;
+    });
+
+    if (record) {
+      return record.isAvailable === true;
+    }
+  }
+
+  return isTherapistScheduledWorking(therapistName, dayIso, dayOfWeek, liveTherapists, availabilityRecords);
 }
 
 // Configured official clinic roster with multi-department mappings

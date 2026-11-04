@@ -19,6 +19,7 @@ import {
   CLINIC_THERAPISTS_ROSTER,
   getTherapistShiftWindow,
   isTherapistScheduledWorking,
+  isTherapistAvailableOnDate,
 } from "./AvailabilityManagerPage";
 import TherapistShiftModal from "./TherapistShiftModal";
 import SlotAssignmentModal from "./SlotAssignmentModal";
@@ -517,6 +518,11 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
   const [slotAssignmentModal, setSlotAssignmentModal] = useState(null);
 
   const openSessionModal = (schedule) => {
+    // Keep availability records up to date from server when opening routine modal
+    getAvailability().then((availData) => {
+      if (Array.isArray(availData)) setAvailabilityRecords(availData);
+    }).catch(() => {});
+
     const rawSlots = schedule.recurring_slots || schedule.sessions || [];
     const scheduleType = schedule.slot_type || schedule.slotType || "OTA";
     const normalized = rawSlots.map((s) => {
@@ -903,7 +909,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
     const stats = getTherapistWeekStats(therapistId, excludeScheduleId);
     const occupiedMap = stats.occupiedMap;
 
-    const openSlotModalForNew = (day, time, tId, sType) => {
+    const openSlotModalForNew = (day, time, tId, sType, dayIso = null) => {
       if (isReadOnly) {
         if (onToggleSlot) onToggleSlot(day, time);
         return;
@@ -915,6 +921,8 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
         mode: "create",
         day,
         time,
+        dayIso,
+        availabilityRecords,
         initialTherapist: tId,
         initialDepartment: defDept,
         initialSlotType: sType || matrixSlotType || "OTA",
@@ -948,7 +956,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
       });
     };
 
-    const openSlotModalForSlot = (slot, day, time, tId, dept) => {
+    const openSlotModalForSlot = (slot, day, time, tId, dept, dayIso = null) => {
       if (isReadOnly) return;
       const child = childName || schedule?.child_name || sessionModal?.schedule?.child_name || "Child";
       setSlotAssignmentModal({
@@ -956,6 +964,8 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
         mode: "edit",
         day,
         time,
+        dayIso,
+        availabilityRecords,
         initialTherapist: tId,
         initialDepartment: dept,
         initialSlotType: slot.slot_type || slot.slotType || matrixSlotType || "OTA",
@@ -1399,7 +1409,9 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                 const dayMeta = activeWeek?.weekDates?.[d];
                 const isToday = Boolean(dayMeta?.isToday);
                 const dayIdx = DAY_NAME_TO_INDEX[d];
-                const isDayWorking = isTherapistScheduledWorking(therapistId, dayMeta?.iso, dayIdx, liveTherapists);
+                const isDayBaseWorking = isTherapistScheduledWorking(therapistId, dayMeta?.iso, dayIdx, liveTherapists);
+                const isDayWorking = isTherapistAvailableOnDate(therapistId, dayMeta?.iso, dayIdx, liveTherapists, availabilityRecords);
+                const isSpecialShift = isDayWorking && !isDayBaseWorking;
                 const satNum = dayMeta ? Math.ceil(dayMeta.dayNum / 7) : null;
                 const isSaturday = d === "Saturday";
 
@@ -1443,7 +1455,25 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                         </span>
                       </div>
                     )}
-                    {dayMeta && isDayWorking && isSaturday && (
+                    {dayMeta && isDayWorking && isSpecialShift && (
+                      <div style={{ marginTop: 3 }}>
+                        <span
+                          style={{
+                            display: "inline-block",
+                            fontSize: 9.5,
+                            fontWeight: 800,
+                            color: "#6d28d9",
+                            background: "#f5f3ff",
+                            padding: "1px 6px",
+                            borderRadius: 4,
+                            border: "1px solid #ddd6fe",
+                          }}
+                        >
+                          ✨ Open (Special)
+                        </span>
+                      </div>
+                    )}
+                    {dayMeta && isDayWorking && !isSpecialShift && isSaturday && (
                       <div style={{ marginTop: 3 }}>
                         <span
                           style={{
@@ -1479,7 +1509,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                     const dayIdx = DAY_NAME_TO_INDEX[day];
                     const dayMeta = activeWeek?.weekDates?.[day];
                     const dayIso = dayMeta?.iso || null;
-                    const isWorking = isTherapistScheduledWorking(therapistId, dayIso, dayIdx, liveTherapists);
+                    const isWorking = isTherapistAvailableOnDate(therapistId, dayIso, dayIdx, liveTherapists, availabilityRecords);
 
                     const childSlot = (currentSlots || []).find(
                       (s) =>
@@ -1503,7 +1533,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                           <button
                             type="button"
                             className="selected-slot-chip"
-                            onClick={() => openSlotModalForSlot(childSlot, day, time, slotTherapist, slotTherapy)}
+                            onClick={() => openSlotModalForSlot(childSlot, day, time, slotTherapist, slotTherapy, dayIso)}
                             title={
                               isConflictWithOther
                                 ? `Collision: Also booked for "${childOccName}". Click to edit or release.`
@@ -1727,7 +1757,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
                         <button
                           type="button"
                           className="availability-slot-btn"
-                          onClick={() => openSlotModalForNew(day, time, therapistId, matrixSlotType)}
+                          onClick={() => openSlotModalForNew(day, time, therapistId, matrixSlotType, dayIso)}
                           title={`Click to assign ${day} ${time} as ${matrixSlotType === "School" ? "School Hold (Hidden from WA)" : "OTA (Open to all)"}`}
                           style={{
                             borderColor: matrixSlotType === "School" ? "#f59e0b" : undefined,

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import Button from "./Button";
-import { getDefaultDiscipline, DEPARTMENT_OPTIONS } from "./RecurringSlotsPage";
-import { isTherapistScheduledWorking } from "./AvailabilityManagerPage";
+import { getDefaultDiscipline } from "./RecurringSlotsPage";
+import { isTherapistScheduledWorking, isTherapistAvailableOnDate } from "./AvailabilityManagerPage";
 
 const DAY_NAME_TO_INDEX = {
   Sunday: 0,
@@ -13,11 +13,54 @@ const DAY_NAME_TO_INDEX = {
   Saturday: 6,
 };
 
+const DEPARTMENT_OPTIONS = [
+  "Occupational Therapy",
+  "Special Education",
+  "Physical Education / Physiotherapy",
+  "Speech Therapy",
+  "Counselling",
+  "Remedial & Academic Support",
+];
+
+// Helper to match therapist department against the selected clinical department
+function therapistMatchesDepartment(therapist, targetDept, liveTherapists) {
+  if (!targetDept) return true;
+  const tName = typeof therapist === "string" ? therapist : (therapist?.name || therapist?.therapistName || "");
+  const tDept = typeof therapist === "object" ? (therapist?.department || "") : "";
+  const tDepts = typeof therapist === "object" && Array.isArray(therapist?.departments) ? therapist.departments : [];
+
+  // Check canonical default discipline from helper
+  const canonical = getDefaultDiscipline(tName, liveTherapists);
+  if (canonical && canonical.toLowerCase() === targetDept.toLowerCase()) return true;
+
+  const targetLower = targetDept.toLowerCase();
+
+  const checkStr = (str) => {
+    if (!str) return false;
+    const s = str.toLowerCase();
+    if (targetLower.includes("occupational") && (s.includes("ot") || s.includes("occupational"))) return true;
+    if (targetLower.includes("special") && (s.includes("special") || s.includes("educat"))) return true;
+    if ((targetLower.includes("physio") || targetLower.includes("physical")) && (s.includes("physio") || s.includes("physical"))) return true;
+    if (targetLower.includes("speech") && s.includes("speech")) return true;
+    if (targetLower.includes("counsel") && (s.includes("counsel") || s.includes("parental") || s.includes("psych"))) return true;
+    if ((targetLower.includes("academic") || targetLower.includes("remedial")) && (s.includes("academic") || s.includes("remedial"))) return true;
+    return s === targetLower || targetLower.includes(s) || s.includes(targetLower);
+  };
+
+  if (checkStr(tDept)) return true;
+  for (const d of tDepts) {
+    if (checkStr(d)) return true;
+  }
+  return false;
+}
+
 export default function SlotAssignmentModal({
   isOpen,
   mode = "create", // "create" | "edit"
   day = "Monday",
   time = "10:00",
+  dayIso = null,
+  availabilityRecords = [],
   initialTherapist = "",
   initialDepartment = "",
   initialSlotType = "OTA",
@@ -30,46 +73,164 @@ export default function SlotAssignmentModal({
   getTherapistOccupiedSlots,
   excludeScheduleId = null,
 }) {
-  const [selectedTherapist, setSelectedTherapist] = useState(initialTherapist || therapistsList[0] || "Ms. Nikki");
-  const [selectedDepartment, setSelectedDepartment] = useState(() => {
+  // 1. Client-Side Deduplication (In-Memory Only)
+  // Strips any local mock fallback array and deduplicates purely in JavaScript by _id / canonical name
+  const uniqueTherapists = useMemo(() => {
+    const list = [];
+    const seenIds = new Set();
+    const seenNames = new Set();
+
+    const normalizeCanonicalName = (rawName) => {
+      if (!rawName) return "";
+      return String(rawName)
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    };
+
+    // Process incoming liveTherapists from API/store first
+    if (Array.isArray(liveTherapists) && liveTherapists.length > 0) {
+      for (const t of liveTherapists) {
+        if (!t || t.active === false) continue;
+        const id = String(t._id || t.id || "");
+        const name = String(t.name || t.therapistName || "").trim();
+        if (!name) continue;
+
+        const canonical = normalizeCanonicalName(name);
+        if (id && seenIds.has(id)) continue;
+        if (canonical && seenNames.has(canonical)) continue;
+
+        if (id) seenIds.add(id);
+        if (canonical) seenNames.add(canonical);
+
+        list.push({
+          id: id || canonical,
+          name: name,
+          department: t.department || "",
+          departments: Array.isArray(t.departments) ? t.departments : (t.department ? [t.department] : []),
+        });
+      }
+    }
+
+    // Process any additional unique therapists from therapistsList
+    if (Array.isArray(therapistsList) && therapistsList.length > 0) {
+      for (const t of therapistsList) {
+        const name = typeof t === "string" ? t.trim() : String(t?.name || t?.therapistName || "").trim();
+        if (!name) continue;
+
+        const canonical = normalizeCanonicalName(name);
+        if (canonical && seenNames.has(canonical)) continue;
+
+        seenNames.add(canonical);
+        list.push({
+          id: canonical,
+          name: name,
+          department: typeof t === "object" ? (t.department || "") : "",
+          departments: typeof t === "object" && Array.isArray(t.departments) ? t.departments : [],
+        });
+      }
+    }
+
+    return list;
+  }, [liveTherapists, therapistsList]);
+
+  // Determine initial department
+  const resolveInitialDepartment = () => {
     if (initialDepartment) return initialDepartment;
-    const initialT = initialTherapist || therapistsList[0] || "Ms. Nikki";
-    return getDefaultDiscipline(initialT, liveTherapists);
-  });
+    if (initialTherapist) return getDefaultDiscipline(initialTherapist, liveTherapists);
+    return DEPARTMENT_OPTIONS[0];
+  };
+
+  // State: Department is Field 1 (Top Dropdown)
+  const [selectedDepartment, setSelectedDepartment] = useState(resolveInitialDepartment);
+  // State: Therapist is Field 2 (Bottom Dropdown)
+  const [selectedTherapist, setSelectedTherapist] = useState(initialTherapist || "");
   const [selectedSlotType, setSelectedSlotType] = useState(initialSlotType || "OTA");
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // Sync state if modal props change
+  // 3. Pure Client-Side Filtering: Filter deduplicated therapist list by selected department
+  const filteredTherapists = useMemo(() => {
+    if (!selectedDepartment) return uniqueTherapists;
+    return uniqueTherapists.filter((t) =>
+      therapistMatchesDepartment(t, selectedDepartment, liveTherapists)
+    );
+  }, [uniqueTherapists, selectedDepartment, liveTherapists]);
+
+  // Synchronize on modal open / prop changes
   useEffect(() => {
     if (isOpen) {
-      const t = initialTherapist || therapistsList[0] || "Ms. Nikki";
-      setSelectedTherapist(t);
-      const dept = initialDepartment || getDefaultDiscipline(t, liveTherapists);
-      setSelectedDepartment(dept);
+      const initDept = initialDepartment || (initialTherapist ? getDefaultDiscipline(initialTherapist, liveTherapists) : DEPARTMENT_OPTIONS[0]);
+      const matchedDept = DEPARTMENT_OPTIONS.find((d) => d.toLowerCase() === initDept.toLowerCase()) || initDept || DEPARTMENT_OPTIONS[0];
+
+      setSelectedDepartment(matchedDept);
+
+      const matching = uniqueTherapists.filter((t) =>
+        therapistMatchesDepartment(t, matchedDept, liveTherapists)
+      );
+
+      if (initialTherapist && matching.some((m) => m.name.toLowerCase() === initialTherapist.toLowerCase())) {
+        setSelectedTherapist(initialTherapist);
+      } else if (matching.length > 0) {
+        setSelectedTherapist(matching[0].name);
+      } else {
+        setSelectedTherapist(initialTherapist || uniqueTherapists[0]?.name || "");
+      }
+
       setSelectedSlotType(initialSlotType || "OTA");
       setSaving(false);
       setDeleting(false);
     }
-  }, [isOpen, initialTherapist, initialDepartment, initialSlotType]);
+  }, [isOpen, initialTherapist, initialDepartment, initialSlotType, uniqueTherapists, liveTherapists]);
 
-  // When therapist changes, automatically update department to that therapist's primary department
-  const handleTherapistChange = (newTherapist) => {
-    setSelectedTherapist(newTherapist);
-    const autoDept = getDefaultDiscipline(newTherapist, liveTherapists);
-    setSelectedDepartment(autoDept);
-  };
-
-  // Manual override for department
+  // When Department (Field 1) changes: update department and adjust therapist (Field 2)
   const handleDepartmentChange = (newDept) => {
     setSelectedDepartment(newDept);
+    const matching = uniqueTherapists.filter((t) =>
+      therapistMatchesDepartment(t, newDept, liveTherapists)
+    );
+    if (matching.length > 0) {
+      const isStillMatching = matching.some(
+        (m) => m.name.toLowerCase() === selectedTherapist.toLowerCase()
+      );
+      if (!isStillMatching) {
+        setSelectedTherapist(matching[0].name);
+      }
+    } else {
+      setSelectedTherapist("");
+    }
   };
 
-  // Collision & working schedule check
+  // Helper: check availability/conflict for a therapist on day + time
+  const getTherapistAvailabilityStatus = (tName) => {
+    if (!tName || !day || !time) return { isAvailable: true, labelSuffix: "" };
+    const dayIdx = DAY_NAME_TO_INDEX[day] ?? 1;
+    const isWorking = isTherapistAvailableOnDate(tName, dayIso, dayIdx, liveTherapists, availabilityRecords);
+
+    let hasClash = false;
+    if (typeof getTherapistOccupiedSlots === "function") {
+      const occMap = getTherapistOccupiedSlots(tName, excludeScheduleId);
+      const bookedChild = occMap[`${day}_${time}`];
+      if (bookedChild) {
+        const occString = typeof bookedChild === "string" ? bookedChild : bookedChild.child_name || bookedChild.childName || "";
+        const isCurrentChild = childName && occString.toLowerCase().trim() === childName.toLowerCase().trim();
+        if (!isCurrentChild && occString) {
+          hasClash = true;
+        }
+      }
+    }
+
+    if (!isWorking || hasClash) {
+      return { isAvailable: false, labelSuffix: " (Schedule Off / Slot Unavailable)" };
+    }
+    return { isAvailable: true, labelSuffix: "" };
+  };
+
+  // Availability preview for currently selected therapist
   const collisionInfo = useMemo(() => {
     if (!selectedTherapist || !day || !time) return null;
     const dayIdx = DAY_NAME_TO_INDEX[day] ?? 1;
-    const isWorking = isTherapistScheduledWorking(selectedTherapist, null, dayIdx, liveTherapists);
+    const isWorking = isTherapistAvailableOnDate(selectedTherapist, dayIso, dayIdx, liveTherapists, availabilityRecords);
 
     let clashName = null;
     let hasClash = false;
@@ -92,14 +253,19 @@ export default function SlotAssignmentModal({
       hasClash,
       clashName,
     };
-  }, [selectedTherapist, day, time, liveTherapists, getTherapistOccupiedSlots, excludeScheduleId, childName]);
+  }, [selectedTherapist, day, time, dayIso, availabilityRecords, liveTherapists, getTherapistOccupiedSlots, excludeScheduleId, childName]);
 
   if (!isOpen) return null;
 
   const handleSaveClick = async () => {
     if (saving) return;
+    if (!selectedTherapist) {
+      alert("Please select a therapist for this slot.");
+      return;
+    }
     setSaving(true);
     try {
+      // Keep payload structure identical to preserve API contract
       await onSave({
         therapist: selectedTherapist,
         department: selectedDepartment,
@@ -138,7 +304,6 @@ export default function SlotAssignmentModal({
     }
   };
 
-  // Helper to format end time for display
   const calculateEndTime = (startStr) => {
     if (!startStr) return "";
     const [h, m] = startStr.split(":").map(Number);
@@ -213,46 +378,11 @@ export default function SlotAssignmentModal({
 
         {/* Modal Body */}
         <div style={{ padding: "20px", display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* Linked Therapist Dropdown */}
+          {/* Field 1 (Top Dropdown): Clinical Department */}
           <div>
             <label style={{ display: "block", fontSize: 12.5, fontWeight: 700, color: "var(--text, #334155)", marginBottom: 6 }}>
-              👤 Assigned Therapist
+              🏥 Clinical Department
             </label>
-            <select
-              value={selectedTherapist}
-              onChange={(e) => handleTherapistChange(e.target.value)}
-              style={{
-                width: "100%",
-                padding: "9px 12px",
-                borderRadius: 8,
-                border: "1.5px solid var(--line, #cbd5e1)",
-                background: "var(--surface, #ffffff)",
-                fontSize: 13.5,
-                fontWeight: 600,
-                color: "var(--text, #0f172a)",
-              }}
-            >
-              {therapistsList.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-            <div style={{ fontSize: 11, color: "var(--muted, #64748b)", marginTop: 4 }}>
-              💡 Selecting a therapist automatically defaults the Department below to their primary discipline.
-            </div>
-          </div>
-
-          {/* Linked Department Dropdown */}
-          <div>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-              <label style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text, #334155)" }}>
-                🏥 Clinical Department
-              </label>
-              <span style={{ fontSize: 11, color: "var(--accent, #0284c7)", fontWeight: 600 }}>
-                (Manual override enabled)
-              </span>
-            </div>
             <select
               value={selectedDepartment}
               onChange={(e) => handleDepartmentChange(e.target.value)}
@@ -276,6 +406,41 @@ export default function SlotAssignmentModal({
                 <option value={selectedDepartment}>
                   {selectedDepartment}
                 </option>
+              )}
+            </select>
+          </div>
+
+          {/* Field 2 (Bottom Dropdown): Assigned Therapist */}
+          <div>
+            <label style={{ display: "block", fontSize: 12.5, fontWeight: 700, color: "var(--text, #334155)", marginBottom: 6 }}>
+              👤 Assigned Therapist
+            </label>
+            <select
+              value={selectedTherapist}
+              onChange={(e) => setSelectedTherapist(e.target.value)}
+              disabled={filteredTherapists.length === 0}
+              style={{
+                width: "100%",
+                padding: "9px 12px",
+                borderRadius: 8,
+                border: "1.5px solid var(--line, #cbd5e1)",
+                background: "var(--surface, #ffffff)",
+                fontSize: 13.5,
+                fontWeight: 600,
+                color: "var(--text, #0f172a)",
+              }}
+            >
+              {filteredTherapists.length === 0 ? (
+                <option value="" disabled>No therapists found for this department</option>
+              ) : (
+                filteredTherapists.map((t) => {
+                  const { labelSuffix } = getTherapistAvailabilityStatus(t.name);
+                  return (
+                    <option key={t.id || t.name} value={t.name}>
+                      {t.name}{labelSuffix}
+                    </option>
+                  );
+                })
               )}
             </select>
           </div>
@@ -305,7 +470,7 @@ export default function SlotAssignmentModal({
             </select>
           </div>
 
-          {/* Live Conflict & Shift Preview Banner */}
+          {/* Live Conflict & Shift Preview Banner with Matrix Pill Preview */}
           {collisionInfo && (
             <div
               style={{
@@ -343,7 +508,7 @@ export default function SlotAssignmentModal({
                 </span>
               </div>
               <div style={{ fontSize: 11, opacity: 0.9 }}>
-                Matrix Pill Preview: <strong>{selectedTherapist} • {selectedDepartment}</strong>
+                Matrix Pill Preview: <strong>{selectedTherapist || "No Therapist Selected"} • {selectedDepartment}</strong>
               </div>
             </div>
           )}
@@ -376,7 +541,7 @@ export default function SlotAssignmentModal({
             </Button>
             <Button
               onClick={handleSaveClick}
-              disabled={saving || deleting}
+              disabled={saving || deleting || !selectedTherapist}
             >
               {saving ? "Saving…" : mode === "edit" ? "Save Changes" : "Assign Slot"}
             </Button>
@@ -386,4 +551,3 @@ export default function SlotAssignmentModal({
     </div>
   );
 }
-
