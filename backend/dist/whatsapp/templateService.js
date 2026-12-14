@@ -72,3 +72,87 @@ export async function sendAppointmentReminderTemplate(input) {
         components,
     });
 }
+/**
+ * Sends the approved `udai_appointment_cancelled` WhatsApp template.
+ * Validates & sanitizes all 5 required body parameters (`body_1` .. `body_5`).
+ */
+export async function sendAppointmentCancelledTemplate(input) {
+    const dedupeKey = input.bookingId
+        ? `udai_appointment_cancelled:${input.bookingId}:${input.to}`
+        : undefined;
+    if (markAndCheckDuplicate(dedupeKey)) {
+        console.log(`[WhatsApp Template] Skipped duplicate cancellation notice for ${dedupeKey}`);
+        return { success: true, data: { skippedDuplicate: true } };
+    }
+    const tpl = WHATSAPP_TEMPLATES.APPOINTMENT_CANCELLED;
+    const components = buildTextComponents([
+        input.body1,
+        input.body2,
+        input.body3,
+        input.body4,
+        input.body5,
+    ]);
+    return sendTemplateMessage({
+        to: input.to,
+        templateName: tpl.name,
+        languageCode: tpl.language.code,
+        namespace: tpl.namespace,
+        components,
+    });
+}
+/**
+ * Sends the approved `udai_appointment_rescheduled` WhatsApp template.
+ * Validates & sanitizes all 5 required body parameters (`body_1` .. `body_5`).
+ */
+export async function sendAppointmentRescheduledTemplate(input) {
+    const dedupeKey = input.rescheduleKey
+        ? `udai_appointment_rescheduled:${input.rescheduleKey}:${input.to}`
+        : undefined;
+    if (markAndCheckDuplicate(dedupeKey)) {
+        console.log(`[WhatsApp Template] Skipped duplicate reschedule notice for ${dedupeKey}`);
+        return { success: true, data: { skippedDuplicate: true } };
+    }
+    const tpl = WHATSAPP_TEMPLATES.APPOINTMENT_RESCHEDULED;
+    const components = buildTextComponents([
+        input.body1,
+        input.body2,
+        input.body3,
+        input.body4,
+        input.body5,
+    ]);
+    return sendTemplateMessage({
+        to: input.to,
+        templateName: tpl.name,
+        languageCode: tpl.language.code,
+        namespace: tpl.namespace,
+        components,
+    });
+}
+/**
+ * Sends the approved `udai_payment_pending_reminder` WhatsApp template.
+ * Validates & sanitizes all 5 required body parameters (`body_1` .. `body_5`).
+ */
+export async function sendPaymentPendingReminderTemplate(input) {
+    const dedupeKey = input.bookingId
+        ? `udai_payment_pending_reminder:${input.bookingId}:${input.to}`
+        : undefined;
+    if (markAndCheckDuplicate(dedupeKey)) {
+        console.log(`[WhatsApp Template] Skipped duplicate payment reminder for ${dedupeKey}`);
+        return { success: true, data: { skippedDuplicate: true } };
+    }
+    const tpl = WHATSAPP_TEMPLATES.PAYMENT_PENDING_REMINDER;
+    const components = buildTextComponents([
+        input.body1,
+        input.body2,
+        input.body3,
+        input.body4,
+        input.body5,
+    ]);
+    return sendTemplateMessage({
+        to: input.to,
+        templateName: tpl.name,
+        languageCode: tpl.language.code,
+        namespace: tpl.namespace,
+        components,
+    });
+}

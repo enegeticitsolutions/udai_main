@@ -17,6 +17,33 @@ export const WHATSAPP_TEMPLATES = {
         namespace: "a306c33c_9f08_449a_bac1_6fee42062afc",
         requiredParams: ["body_1", "body_2", "body_3", "body_4"],
     },
+    APPOINTMENT_CANCELLED: {
+        name: "udai_appointment_cancelled",
+        language: {
+            code: "en",
+            policy: "deterministic",
+        },
+        namespace: "a306c33c_9f08_449a_bac1_6fee42062afc",
+        requiredParams: ["body_1", "body_2", "body_3", "body_4", "body_5"],
+    },
+    APPOINTMENT_RESCHEDULED: {
+        name: "udai_appointment_rescheduled",
+        language: {
+            code: "en",
+            policy: "deterministic",
+        },
+        namespace: "a306c33c_9f08_449a_bac1_6fee42062afc",
+        requiredParams: ["body_1", "body_2", "body_3", "body_4", "body_5"],
+    },
+    PAYMENT_PENDING_REMINDER: {
+        name: "udai_payment_pending_reminder",
+        language: {
+            code: "en",
+            policy: "deterministic",
+        },
+        namespace: "a306c33c_9f08_449a_bac1_6fee42062afc",
+        requiredParams: ["body_1", "body_2", "body_3", "body_4", "body_5"],
+    },
 };
 /**
  * Sanitizes a template variable value for Meta/MSG91 WhatsApp API:

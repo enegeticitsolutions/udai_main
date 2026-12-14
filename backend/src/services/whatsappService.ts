@@ -3,6 +3,9 @@ import {
   sendTemplateMessage,
   sendBookingConfirmedTemplate,
   sendAppointmentReminderTemplate,
+  sendAppointmentCancelledTemplate,
+  sendAppointmentRescheduledTemplate,
+  sendPaymentPendingReminderTemplate,
   WHATSAPP_TEMPLATES,
 } from "../whatsapp/index.js";
 
@@ -43,5 +46,8 @@ export async function sendWhatsAppTemplate(
 export {
   sendBookingConfirmedTemplate,
   sendAppointmentReminderTemplate,
+  sendAppointmentCancelledTemplate,
+  sendAppointmentRescheduledTemplate,
+  sendPaymentPendingReminderTemplate,
   WHATSAPP_TEMPLATES,
 };
