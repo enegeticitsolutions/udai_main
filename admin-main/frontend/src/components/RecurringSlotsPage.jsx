@@ -325,14 +325,35 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
 
   const therapistsList = useMemo(() => {
     const list = [];
+    const seenCanonical = new Set();
+
+    const getCanonicalKey = (rawName) => {
+      const cleaned = String(rawName || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+      if (!cleaned) return "";
+      if (cleaned.includes("nikki")) return "nikki";
+      if (cleaned.includes("harsimran")) return "harsimran";
+      return cleaned;
+    };
+
     if (Array.isArray(liveTherapists) && liveTherapists.length > 0) {
       liveTherapists.filter((t) => t.active !== false).forEach((t) => {
         const name = (t.name || t.therapistName || "").trim();
-        if (name && !list.includes(name)) list.push(name);
+        const key = getCanonicalKey(name);
+        if (name && key && !seenCanonical.has(key)) {
+          seenCanonical.add(key);
+          list.push(name);
+        }
       });
     }
     THERAPISTS.forEach((t) => {
-      if (!list.includes(t)) list.push(t);
+      const key = getCanonicalKey(t);
+      if (t && key && !seenCanonical.has(key)) {
+        seenCanonical.add(key);
+        list.push(t);
+      }
     });
     return list;
   }, [liveTherapists]);
@@ -1091,8 +1112,8 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
           </span>
         </div>
 
-        {/* Scrollable / Flex Wrap of Therapist Pills */}
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", maxHeight: 110, overflowY: "auto", padding: "2px 0" }}>
+        {/* Flex Wrap of Therapist Pills (Full visibility, no clipping) */}
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", padding: "2px 0" }}>
           {therapistsList.map((t) => {
             const isSelected = t === therapistId;
             const tStats = getTherapistWeekStats(t, excludeScheduleId);
@@ -2116,8 +2137,17 @@ const filteredSchedules = useMemo(() => {
       }
     }
     if (filterTherapist) {
-      const tMatch = topTherapist.includes(filterTherapist.toLowerCase()) ||
-        slots.some((slot) => String(slot.therapist_id || slot.therapistId || "").toLowerCase().includes(filterTherapist.toLowerCase()));
+      const cleanTarget = filterTherapist
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+      const firstWord = cleanTarget.split(/\s+/)[0] || cleanTarget;
+      const matchesTherapist = (val) => {
+        const v = String(val || "").toLowerCase();
+        return v.includes(cleanTarget) || (firstWord.length >= 3 && v.includes(firstWord));
+      };
+      const tMatch = matchesTherapist(topTherapist) ||
+        slots.some((slot) => matchesTherapist(slot.therapist_id || slot.therapistId));
       if (!tMatch) return false;
     }
     if (filterStatus && st !== filterStatus.toUpperCase()) {

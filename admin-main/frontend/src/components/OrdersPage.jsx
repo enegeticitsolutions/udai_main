@@ -71,7 +71,7 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
   const [sortBy, setSortBy] = useState("newest");
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedOrder, setSelectedOrder] = useState(null);
-  const pageSize = 12;
+  const pageSize = 10;
 
   useEffect(() => {
     setItems(orders);
@@ -184,31 +184,31 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "14px", width: "100%", maxWidth: "100%", boxSizing: "border-box" }}>
       {/* PAGE HEADER */}
       <div
         style={{
           display: "flex",
           justifyContent: "space-between",
-          alignItems: "flex-start",
+          alignItems: "center",
           flexWrap: "wrap",
-          gap: "16px",
+          gap: "12px",
           background: "#ffffff",
-          padding: "24px 28px",
-          borderRadius: "16px",
+          padding: "14px 20px",
+          borderRadius: "14px",
           border: "1px solid #e2e8f0",
           boxShadow: "0 1px 3px rgba(0,0,0,0.03)",
         }}
       >
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "4px" }}>
-            <h1 style={{ fontSize: "1.6rem", fontWeight: 700, color: "#0f172a", margin: 0 }}>
-              Orders & Purchases
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "2px" }}>
+            <h1 style={{ fontSize: "1.25rem", fontWeight: 700, color: "#0f172a", margin: 0 }}>
+              Orders &amp; Purchases
             </h1>
             <Badge tone="blue">Payment Link Active</Badge>
           </div>
-          <p style={{ color: "#64748b", fontSize: "0.9rem", margin: 0 }}>
-            Realtime customer store orders, payment link conversions & fulfillment records.
+          <p style={{ color: "#64748b", fontSize: "0.82rem", margin: 0 }}>
+            Realtime customer store orders, payment link conversions &amp; fulfillment records.
           </p>
         </div>
 
@@ -251,27 +251,28 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-          gap: "16px",
+          gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+          gap: "12px",
         }}
       >
         {/* Total Orders */}
         <div
           style={{
             background: "#ffffff",
-            padding: "20px",
-            borderRadius: "16px",
+            padding: "14px 16px",
+            borderRadius: "12px",
             border: "1px solid #e2e8f0",
             boxShadow: "0 1px 3px rgba(0,0,0,0.02)",
+            minWidth: 0,
           }}
         >
-          <div style={{ color: "#64748b", fontSize: "0.8rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
+          <div style={{ color: "#64748b", fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
             Total Orders
           </div>
-          <div style={{ fontSize: "1.8rem", fontWeight: 800, color: "#0f172a", marginTop: "8px", letterSpacing: "-0.02em" }}>
+          <div style={{ fontSize: "1.45rem", fontWeight: 800, color: "#0f172a", marginTop: "4px", letterSpacing: "-0.02em" }}>
             {totalOrders}
           </div>
-          <div style={{ fontSize: "0.8rem", color: "#64748b", marginTop: "6px" }}>
+          <div style={{ fontSize: "0.75rem", color: "#64748b", marginTop: "2px" }}>
             Recorded order transactions
           </div>
         </div>
@@ -280,19 +281,20 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
         <div
           style={{
             background: "#ffffff",
-            padding: "20px",
-            borderRadius: "16px",
+            padding: "14px 16px",
+            borderRadius: "12px",
             border: "1px solid #e2e8f0",
             boxShadow: "0 1px 3px rgba(0,0,0,0.02)",
+            minWidth: 0,
           }}
         >
-          <div style={{ color: "#64748b", fontSize: "0.8rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
+          <div style={{ color: "#64748b", fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
             Paid / Completed
           </div>
-          <div style={{ fontSize: "1.8rem", fontWeight: 800, color: "#10b981", marginTop: "8px", letterSpacing: "-0.02em" }}>
+          <div style={{ fontSize: "1.45rem", fontWeight: 800, color: "#10b981", marginTop: "4px", letterSpacing: "-0.02em" }}>
             {paidOrders.length}
           </div>
-          <div style={{ fontSize: "0.8rem", color: "#059669", fontWeight: 600, marginTop: "6px" }}>
+          <div style={{ fontSize: "0.75rem", color: "#059669", fontWeight: 600, marginTop: "2px" }}>
             {formatCurrency(paidRevenue)} collected
           </div>
         </div>
@@ -301,19 +303,20 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
         <div
           style={{
             background: "#ffffff",
-            padding: "20px",
-            borderRadius: "16px",
+            padding: "14px 16px",
+            borderRadius: "12px",
             border: "1px solid #e2e8f0",
             boxShadow: "0 1px 3px rgba(0,0,0,0.02)",
+            minWidth: 0,
           }}
         >
-          <div style={{ color: "#64748b", fontSize: "0.8rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
+          <div style={{ color: "#64748b", fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
             Initiated / Pending
           </div>
-          <div style={{ fontSize: "1.8rem", fontWeight: 800, color: "#d97706", marginTop: "8px", letterSpacing: "-0.02em" }}>
+          <div style={{ fontSize: "1.45rem", fontWeight: 800, color: "#d97706", marginTop: "4px", letterSpacing: "-0.02em" }}>
             {initiatedOrders.length}
           </div>
-          <div style={{ fontSize: "0.8rem", color: "#64748b", marginTop: "6px" }}>
+          <div style={{ fontSize: "0.75rem", color: "#64748b", marginTop: "2px" }}>
             Awaiting gateway payment
           </div>
         </div>
@@ -322,19 +325,20 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
         <div
           style={{
             background: "#ffffff",
-            padding: "20px",
-            borderRadius: "16px",
+            padding: "14px 16px",
+            borderRadius: "12px",
             border: "1px solid #e2e8f0",
             boxShadow: "0 1px 3px rgba(0,0,0,0.02)",
+            minWidth: 0,
           }}
         >
-          <div style={{ color: "#64748b", fontSize: "0.8rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
+          <div style={{ color: "#64748b", fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>
             Gross Order Value
           </div>
-          <div style={{ fontSize: "1.8rem", fontWeight: 800, color: "#2563eb", marginTop: "8px", letterSpacing: "-0.02em" }}>
+          <div style={{ fontSize: "1.45rem", fontWeight: 800, color: "#2563eb", marginTop: "4px", letterSpacing: "-0.02em" }}>
             {formatCurrency(totalRevenue)}
           </div>
-          <div style={{ fontSize: "0.8rem", color: "#64748b", marginTop: "6px" }}>
+          <div style={{ fontSize: "0.75rem", color: "#64748b", marginTop: "2px" }}>
             Combined order volume
           </div>
         </div>
@@ -515,25 +519,24 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
         </div>
 
         {/* DATA TABLE */}
-        <div style={{ width: "100%", overflowX: "auto", borderRadius: "12px", border: "1px solid #e2e8f0" }}>
-          <table style={{ width: "100%", minWidth: "1200px", borderCollapse: "collapse", textAlign: "left", fontSize: "0.88rem" }}>
+        <div style={{ width: "100%", borderRadius: "12px", border: "1px solid #e2e8f0", overflow: "hidden" }}>
+          <table style={{ width: "100%", tableLayout: "fixed", borderCollapse: "collapse", textAlign: "left", fontSize: "0.82rem" }}>
             <thead>
               <tr style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0" }}>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "190px" }}>Order Reference</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "250px" }}>Customer</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "220px" }}>Delivery Address</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "180px" }}>Items Purchased</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "130px" }}>Payment Mode</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "110px" }}>Status</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "110px" }}>Amount</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "140px" }}>Order Date</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "100px" }}>Actions</th>
+                <th style={{ padding: "10px 10px", fontWeight: 700, color: "#475569", width: "19%", fontSize: "0.75rem", textTransform: "uppercase" }}>Order Ref</th>
+                <th style={{ padding: "10px 10px", fontWeight: 700, color: "#475569", width: "19%", fontSize: "0.75rem", textTransform: "uppercase" }}>Customer</th>
+                <th style={{ padding: "10px 10px", fontWeight: 700, color: "#475569", width: "19%", fontSize: "0.75rem", textTransform: "uppercase" }}>Items &amp; Address</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "10%", fontSize: "0.75rem", textTransform: "uppercase" }}>Mode</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "9%", fontSize: "0.75rem", textTransform: "uppercase" }}>Status</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "8%", fontSize: "0.75rem", textTransform: "uppercase" }}>Amount</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "10%", fontSize: "0.75rem", textTransform: "uppercase" }}>Date</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "6%", fontSize: "0.75rem", textTransform: "uppercase", textAlign: "center" }}>View</th>
               </tr>
             </thead>
             <tbody>
               {paginatedOrders.length === 0 ? (
                 <tr>
-                  <td colSpan={9} style={{ padding: "48px 16px", textAlign: "center", color: "#64748b" }}>
+                  <td colSpan={8} style={{ padding: "40px 16px", textAlign: "center", color: "#64748b" }}>
                     <div style={{ fontSize: "2rem", marginBottom: "8px" }}>📦</div>
                     <div style={{ fontWeight: 600, color: "#334155" }}>No orders found</div>
                     <div style={{ fontSize: "0.82rem", color: "#94a3b8" }}>Try adjusting your search query or status filter</div>
@@ -585,31 +588,36 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
                       onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
                     >
                       {/* Order Number (Monospace Badge) */}
-                      <td style={{ padding: "14px 16px", verticalAlign: "middle", whiteSpace: "nowrap", minWidth: "190px" }}>
+                      <td style={{ padding: "10px 10px", verticalAlign: "middle", overflow: "hidden" }}>
                         <div
                           style={{
                             fontFamily: "monospace",
                             fontWeight: 700,
-                            fontSize: "0.82rem",
+                            fontSize: "0.75rem",
                             color: "#1e293b",
                             background: "#f1f5f9",
-                            padding: "4px 8px",
+                            padding: "3px 6px",
                             borderRadius: "6px",
                             display: "inline-block",
                             border: "1px solid #e2e8f0",
+                            maxWidth: "100%",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
                           }}
+                          title={orderId}
                         >
                           {orderId}
                         </div>
                       </td>
 
                       {/* Customer Details */}
-                      <td style={{ padding: "14px 16px", verticalAlign: "middle", minWidth: "250px" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: "12px", minWidth: "230px" }}>
+                      <td style={{ padding: "10px 10px", verticalAlign: "middle", overflow: "hidden" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                           <div
                             style={{
-                              width: "38px",
-                              height: "38px",
+                              width: "30px",
+                              height: "30px",
                               borderRadius: "50%",
                               background: avatarColor.bg,
                               color: avatarColor.text,
@@ -618,71 +626,35 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
                               alignItems: "center",
                               justifyContent: "center",
                               fontWeight: 700,
-                              fontSize: "0.82rem",
+                              fontSize: "0.72rem",
                               flexShrink: 0,
                             }}
                           >
                             {initials}
                           </div>
                           <div style={{ minWidth: 0, overflow: "hidden" }}>
-                            <div style={{ fontWeight: 600, color: "#0f172a", fontSize: "0.92rem", whiteSpace: "nowrap" }}>
+                            <div style={{ fontWeight: 600, color: "#0f172a", fontSize: "0.84rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                               {customerName}
                             </div>
-                            <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "2px", whiteSpace: "nowrap" }}>
+                            <div style={{ fontSize: "0.73rem", color: "#64748b", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                               {order.customerEmail || (order.shippingAddress && order.shippingAddress.email) || "—"}
                             </div>
                             {(order.customerPhone || (order.shippingAddress && order.shippingAddress.mobile)) && (
-                              <div style={{ fontSize: "0.74rem", color: "#94a3b8", marginTop: "1px", whiteSpace: "nowrap" }}>
-                                📞 +91 {order.customerPhone || (order.shippingAddress && order.shippingAddress.mobile)}
+                              <div style={{ fontSize: "0.7rem", color: "#94a3b8", whiteSpace: "nowrap" }}>
+                                📞 {order.customerPhone || (order.shippingAddress && order.shippingAddress.mobile)}
                               </div>
                             )}
                           </div>
                         </div>
                       </td>
 
-                      {/* Delivery Address */}
-                      <td style={{ padding: "14px 16px", verticalAlign: "middle", maxWidth: "240px" }}>
-                        {order.shippingAddress ? (
-                          <div style={{ fontSize: "0.82rem", color: "#334155", lineHeight: 1.35 }}>
-                            <div style={{ fontWeight: 600, color: "#0f172a", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                              📍 {order.shippingAddress.city || "—"}{order.shippingAddress.state ? `, ${order.shippingAddress.state}` : ""} {order.shippingAddress.pincode ? `(${order.shippingAddress.pincode})` : ""}
-                            </div>
-                            <div
-                              style={{
-                                fontSize: "0.76rem",
-                                color: "#64748b",
-                                marginTop: "2px",
-                                whiteSpace: "nowrap",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                              }}
-                              title={[
-                                order.shippingAddress.house,
-                                order.shippingAddress.area,
-                                order.shippingAddress.landmark,
-                                order.shippingAddress.city,
-                                order.shippingAddress.state,
-                                order.shippingAddress.pincode,
-                                order.shippingAddress.country,
-                              ]
-                                .filter(Boolean)
-                                .join(", ")}
-                            >
-                              {[order.shippingAddress.house, order.shippingAddress.area, order.shippingAddress.landmark].filter(Boolean).join(", ") || "—"}
-                            </div>
-                          </div>
-                        ) : (
-                          <span style={{ fontSize: "0.78rem", color: "#94a3b8" }}>—</span>
-                        )}
-                      </td>
-
-                      {/* Items */}
-                      <td style={{ padding: "14px 16px", verticalAlign: "middle", maxWidth: "220px" }}>
+                      {/* Items & Delivery Address Combined */}
+                      <td style={{ padding: "10px 10px", verticalAlign: "middle", overflow: "hidden" }}>
                         <div
                           style={{
-                            color: "#334155",
-                            fontSize: "0.82rem",
-                            lineHeight: 1.4,
+                            color: "#0f172a",
+                            fontWeight: 600,
+                            fontSize: "0.78rem",
                             whiteSpace: "nowrap",
                             overflow: "hidden",
                             textOverflow: "ellipsis",
@@ -691,6 +663,29 @@ export default function OrdersPage({ orders = [], onUpdateOrder }) {
                         >
                           {itemsDisplay}
                         </div>
+                        {order.shippingAddress ? (
+                          <div
+                            style={{
+                              fontSize: "0.72rem",
+                              color: "#64748b",
+                              marginTop: "2px",
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                            title={[
+                              order.shippingAddress.house,
+                              order.shippingAddress.area,
+                              order.shippingAddress.city,
+                              order.shippingAddress.state,
+                              order.shippingAddress.pincode,
+                            ].filter(Boolean).join(", ")}
+                          >
+                            📍 {order.shippingAddress.city || "—"}{order.shippingAddress.pincode ? ` (${order.shippingAddress.pincode})` : ""}
+                          </div>
+                        ) : (
+                          <div style={{ fontSize: "0.72rem", color: "#94a3b8", marginTop: "2px" }}>No shipping address</div>
+                        )}
                       </td>
 
                       {/* Payment Mode */}

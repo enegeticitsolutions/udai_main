@@ -636,10 +636,16 @@ function VolunteersPage({ volunteers, onUpdateVolunteer, onApproveVolunteer }) {
   const [statusFilter, setStatusFilter] = useState("All Status");
   const [sortOrder, setSortOrder] = useState("Newest First");
   const [activeDropdown, setActiveDropdown] = useState(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const pageSize = 10;
 
   useEffect(() => {
     setItems(volunteers);
   }, [volunteers]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, statusFilter, sortOrder]);
 
   async function updateVolunteerStatus(volunteer, newStatus) {
     const volId = volunteer.id;
@@ -699,6 +705,17 @@ function VolunteersPage({ volunteers, onUpdateVolunteer, onApproveVolunteer }) {
     if (["approved", "task_assigned"].includes(status)) return { label: "Approved", tone: "green" };
     if (status === "rejected") return { label: "Rejected", tone: "red" };
     return { label: status || "Unknown", tone: "slate" };
+  };
+
+  const totalVolPages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
+  const safeVolPage = Math.min(currentPage, totalVolPages);
+  const paginatedVols = filteredItems.slice((safeVolPage - 1) * pageSize, safeVolPage * pageSize);
+
+  const formatAppliedDate = (raw) => {
+    if (!raw) return "—";
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return String(raw).split("T")[0];
+    return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
   };
 
   return (
@@ -779,37 +796,37 @@ function VolunteersPage({ volunteers, onUpdateVolunteer, onApproveVolunteer }) {
           </button>
         </div>
 
-        <div className="table-responsive">
-          <table className="volunteers-table">
+        <div className="table-responsive" style={{ overflowX: "visible" }}>
+          <table className="volunteers-table" style={{ width: "100%", tableLayout: "fixed", borderCollapse: "collapse" }}>
             <thead>
               <tr>
-                <th>Full Name</th>
-                <th>Email</th>
-                <th>Phone</th>
-                <th>Availability</th>
-                <th>Interest</th>
-                <th>Applied On</th>
-                <th>Status</th>
-                <th className="text-center">Action</th>
+                <th style={{ width: "16%", whiteSpace: "nowrap" }}>Full Name</th>
+                <th style={{ width: "22%", whiteSpace: "nowrap" }}>Email</th>
+                <th style={{ width: "12%", whiteSpace: "nowrap" }}>Phone</th>
+                <th style={{ width: "11%", whiteSpace: "nowrap" }}>Availability</th>
+                <th style={{ width: "17%", whiteSpace: "nowrap" }}>Interest</th>
+                <th style={{ width: "10%", whiteSpace: "nowrap" }}>Applied On</th>
+                <th style={{ width: "92px", whiteSpace: "nowrap", textAlign: "center" }}>Status</th>
+                <th style={{ width: "60px", whiteSpace: "nowrap", textAlign: "center" }}>Action</th>
               </tr>
             </thead>
             <tbody>
-              {filteredItems.map((vol) => {
+              {paginatedVols.map((vol) => {
                 const badge = displayStatus(vol.status);
-                const appliedOn = vol.createdAt 
-                  ? vol.createdAt.split(" ").slice(0, 3).join(" ")
-                  : "20 May 2026";
+                const appliedOn = formatAppliedDate(vol.createdAt);
 
                 return (
                   <tr key={vol.id}>
-                    <td>{vol.name}</td>
-                    <td>{vol.email}</td>
-                    <td>{vol.phone}</td>
-                    <td>{vol.availability}</td>
-                    <td>{vol.interestArea}</td>
-                    <td>{appliedOn}</td>
-                    <td>
-                      <Badge tone={badge.tone}>{badge.label}</Badge>
+                    <td style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 600 }} title={vol.name}>{vol.name}</td>
+                    <td style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={vol.email}>{vol.email}</td>
+                    <td style={{ whiteSpace: "nowrap", fontFamily: "monospace", fontSize: "12.5px" }}>{vol.phone}</td>
+                    <td style={{ whiteSpace: "nowrap" }}>{vol.availability}</td>
+                    <td style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={vol.interestArea}>{vol.interestArea}</td>
+                    <td style={{ whiteSpace: "nowrap", fontSize: "12.5px", color: "#475569" }}>{appliedOn}</td>
+                    <td style={{ whiteSpace: "nowrap", textAlign: "center" }}>
+                      <span style={{ display: "inline-block", whiteSpace: "nowrap" }}>
+                        <Badge tone={badge.tone}>{badge.label}</Badge>
+                      </span>
                     </td>
                     <td>
                       <div className="actions-cell relative">
@@ -856,7 +873,7 @@ function VolunteersPage({ volunteers, onUpdateVolunteer, onApproveVolunteer }) {
               })}
               {filteredItems.length === 0 && (
                 <tr>
-                  <td colSpan="11" className="text-center" style={{ padding: "32px" }}>No volunteers found.</td>
+                  <td colSpan="8" className="text-center" style={{ padding: "32px" }}>No volunteers found.</td>
                 </tr>
               )}
             </tbody>
@@ -864,15 +881,30 @@ function VolunteersPage({ volunteers, onUpdateVolunteer, onApproveVolunteer }) {
         </div>
 
         <div className="pagination-row">
-          <span>Showing 1 to {filteredItems.length} of {totalApplications} entries</span>
-          <div className="pagination-controls">
-            <button>&lt;</button>
-            <button className="active">1</button>
-            <button>2</button>
-            <button>3</button>
-            <span>...</span>
-            <button>19</button>
-            <button>&gt;</button>
+          <span>
+            Showing {filteredItems.length === 0 ? 0 : (safeVolPage - 1) * pageSize + 1} to{" "}
+            {Math.min(safeVolPage * pageSize, filteredItems.length)} of {filteredItems.length} entries
+          </span>
+          <div className="pagination-controls" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+            <button
+              type="button"
+              disabled={safeVolPage <= 1}
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              style={{ opacity: safeVolPage <= 1 ? 0.5 : 1, cursor: safeVolPage <= 1 ? "not-allowed" : "pointer" }}
+            >
+              &lt;
+            </button>
+            <span style={{ fontSize: "12.5px", fontWeight: 600, padding: "0 8px" }}>
+              Page {safeVolPage} / {totalVolPages}
+            </span>
+            <button
+              type="button"
+              disabled={safeVolPage >= totalVolPages}
+              onClick={() => setCurrentPage((p) => Math.min(totalVolPages, p + 1))}
+              style={{ opacity: safeVolPage >= totalVolPages ? 0.5 : 1, cursor: safeVolPage >= totalVolPages ? "not-allowed" : "pointer" }}
+            >
+              &gt;
+            </button>
           </div>
         </div>
       </div>

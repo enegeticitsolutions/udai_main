@@ -100,30 +100,55 @@ export function calculateAppointmentFee(params) {
         deptLower.includes("parental") ||
         department === "Child and Parental Counselling" ||
         department === "Counselling";
-    // New patient — fee depends only on consultation mode
-    if (isNew) {
+    const sf = session_frequency.toLowerCase().trim();
+    let parsedSessions = 1;
+    if (sf) {
+        if (sf.includes("4500") || sf.includes("2400")) {
+            parsedSessions = 3;
+        }
+        else if (sf.includes("3000") || sf.includes("1600")) {
+            parsedSessions = 2;
+        }
+        else if (sf.includes("full_week") || sf.includes("full week")) {
+            parsedSessions = 5;
+        }
+        else {
+            const numMatch = sf.match(/(\d+)\s*(?:day|session|sessions|days|wk|week)?/i);
+            if (numMatch) {
+                const n = parseInt(numMatch[1], 10);
+                if (n >= 2 && n <= 30)
+                    parsedSessions = n;
+            }
+        }
+    }
+    // New patient — fee depends on consultation mode (unless multi-session explicitly chosen)
+    if (isNew && parsedSessions <= 1) {
         const amount = isOnline ? FEE_ONLINE : FEE_OFFLINE;
         return { amount, totalSessions: 1, feeCharged: amount };
     }
-    // Returning patient + Child and Parental Counselling — tiered by session frequency
+    // Child and Parental Counselling — ₹1500 per session
     if (isCounselling) {
-        const sf = session_frequency.toLowerCase().trim();
-        if (sf.includes("3 day") || sf.includes("3day") || sf.includes("4500") || sf.includes("3 session") || sf.includes("2400")) {
-            return { amount: FEE_COUNSELLING_3DAYS, totalSessions: 3, feeCharged: FEE_COUNSELLING_3DAYS };
-        }
-        if (sf.includes("2 day") || sf.includes("2day") || sf.includes("3000") || sf.includes("2 session") || sf.includes("1600")) {
-            return { amount: FEE_COUNSELLING_2DAYS, totalSessions: 2, feeCharged: FEE_COUNSELLING_2DAYS };
-        }
-        // Single session (default)
-        return { amount: FEE_COUNSELLING_SINGLE, totalSessions: 1, feeCharged: FEE_COUNSELLING_SINGLE };
+        const total = parsedSessions * FEE_COUNSELLING_SINGLE;
+        return { amount: total, totalSessions: parsedSessions, feeCharged: total };
     }
-    // Returning patient + other services — same online/offline tiers
-    const amount = isOnline ? FEE_ONLINE : FEE_OFFLINE;
-    return { amount, totalSessions: 1, feeCharged: amount };
+    // Other services — ₹600 online / ₹800 offline per session
+    const perSessionFee = isOnline ? FEE_ONLINE : FEE_OFFLINE;
+    const total = parsedSessions * perSessionFee;
+    return { amount: total, totalSessions: parsedSessions, feeCharged: total };
 }
 const appointmentCollection = "appointments";
 function storedAppointmentsPath() {
     return path.join(config.storageDir, "appointments.json");
+}
+function isTemplatePlaceholder(val) {
+    const s = val.trim();
+    return (!s ||
+        s.startsWith("{{") ||
+        s.startsWith("@") ||
+        s.includes("{{") ||
+        s === "undefined" ||
+        s === "null" ||
+        s === "Not specified");
 }
 function pick(body, ...keys) {
     if (!body || typeof body !== "object")
@@ -131,14 +156,18 @@ function pick(body, ...keys) {
     for (const key of keys) {
         const value = body[key];
         if (value !== undefined && value !== null) {
-            if (typeof value === "string" && value.trim() !== "")
-                return value.trim();
-            if (typeof value === "number" || typeof value === "boolean")
+            if (typeof value === "string") {
+                const trimmed = value.trim();
+                if (trimmed !== "" && !isTemplatePlaceholder(trimmed))
+                    return trimmed;
+            }
+            else if (typeof value === "number" || typeof value === "boolean") {
                 return String(value);
-            if (typeof value === "object") {
+            }
+            else if (typeof value === "object") {
                 const obj = value;
                 const inner = String(obj.value ?? obj.name ?? obj.label ?? obj.title ?? obj.id ?? "").trim();
-                if (inner)
+                if (inner && !isTemplatePlaceholder(inner))
                     return inner;
             }
         }
@@ -253,13 +282,16 @@ export function parseMsg91AppointmentPayload(payload) {
     const rawPhone = pick(data, "phoneNumber", "phone_number", "phone", "sender", "from", "mobile", "mobileNumber", "mobile_number", "customerNumber", "customer_number", "customer_mobile", "wa_id", "wa_number", "whatsapp_number", "caller", "msisdn", "number", "user_phone", "user_id", "receiver") ||
         pick(root, "phoneNumber", "phone_number", "phone", "customerNumber", "customer_mobile", "from", "mobile", "wa_id");
     const cleanPhone = normalizePhone(rawPhone);
-    // Child / Patient Name: Extract with flexible fallback
-    const rawChildName = pick(data, "patientName", "patient_name", "childName", "child_name", "name_of_child", "nameOfChild", "child", "name", "full_name", "customerName", "userName", "user_name") ||
-        pick(root, "patientName", "childName", "name", "customerName") ||
+    // Child / Patient Name: Extract with flexible fallback across nested objects
+    const customerObj = (data?.customer ?? root?.customer ?? data?.contact ?? root?.contact ?? data?.userDetails ?? root?.userDetails ?? {});
+    const rawChildName = pick(data, "patientName", "patient_name", "childName", "child_name", "name_of_child", "nameOfChild", "child", "name", "full_name", "fullName", "customerName", "customer_name", "userName", "user_name", "profileName", "profile_name") ||
+        pick(root, "patientName", "patient_name", "childName", "child_name", "name", "full_name", "fullName", "customerName", "customer_name", "profileName", "profile_name") ||
+        pick(customerObj, "childName", "child_name", "patientName", "name", "fullName", "full_name", "profileName") ||
         "Not specified";
     // Parent Name:
-    const rawParentName = pick(data, "parentName", "parent_name", "parent", "guardianName", "guardian_name") ||
-        pick(root, "parentName", "parent", "guardianName") ||
+    const rawParentName = pick(data, "parentName", "parent_name", "parent", "guardianName", "guardian_name", "customerName", "customer_name", "profileName", "profile_name") ||
+        pick(root, "parentName", "parent_name", "parent", "guardianName", "guardian_name", "customerName", "customer_name", "profileName", "profile_name") ||
+        pick(customerObj, "parentName", "parent_name", "name", "profileName") ||
         "";
     // Age:
     const rawAge = pick(data, "age", "child_age", "childAge", "age_of_child", "ageOfChild", "patient_age", "patientAge") ||
@@ -536,6 +568,35 @@ export async function saveMsg91Appointment(payload) {
     const digitsOnly = String(input.phoneNumber || "").replace(/\D/g, "");
     const cleanPhone = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : "";
     let priorBookings = 0;
+    // Fallback name lookup if patientName is missing / "Not specified"
+    if (db && cleanPhone && (!input.patientName || input.patientName === "Not specified")) {
+        try {
+            const phoneRegex = new RegExp(`${cleanPhone}$`);
+            const schedDoc = await db.collection("childschedules").findOne({
+                $or: [{ parent_phone: phoneRegex }, { phone: phoneRegex }],
+                child_name: { $exists: true, $nin: ["", "Not specified"] },
+            });
+            if (schedDoc?.child_name) {
+                input.patientName = String(schedDoc.child_name).trim();
+                if (!input.parentName && schedDoc.parent_name)
+                    input.parentName = String(schedDoc.parent_name).trim();
+            }
+            else {
+                const prevNamedAppt = await db.collection("appointments").findOne({
+                    $or: [{ phoneNumber: phoneRegex }, { phone: phoneRegex }],
+                    patientName: { $exists: true, $nin: ["", "Not specified"] },
+                }, { sort: { createdAt: -1, _id: -1 } });
+                if (prevNamedAppt?.patientName) {
+                    input.patientName = String(prevNamedAppt.patientName).trim();
+                    if (!input.parentName && prevNamedAppt.parentName)
+                        input.parentName = String(prevNamedAppt.parentName).trim();
+                }
+            }
+        }
+        catch {
+            // ignore name lookup failure
+        }
+    }
     if (db && cleanPhone) {
         const phoneRegex = new RegExp(`${cleanPhone}$`);
         const apptFilter = {

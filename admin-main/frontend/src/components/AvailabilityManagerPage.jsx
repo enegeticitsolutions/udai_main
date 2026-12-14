@@ -347,6 +347,17 @@ export default function AvailabilityManagerPage({ therapists: propTherapists = [
       .catch(() => {});
   }, [propTherapists]);
 
+  const getCanonicalTherapistKey = (rawName) => {
+    const cleaned = String(rawName || "")
+      .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+      .trim()
+      .toLowerCase();
+    if (!cleaned) return "";
+    if (cleaned.includes("nikki")) return "nikki";
+    if (cleaned.includes("harsimran")) return "harsimran";
+    return cleaned;
+  };
+
   const dynamicRoster = useMemo(() => {
     const roster = [];
     const seen = new Set();
@@ -354,11 +365,12 @@ export default function AvailabilityManagerPage({ therapists: propTherapists = [
     if (Array.isArray(liveTherapists) && liveTherapists.length > 0) {
       liveTherapists.filter((t) => t.active !== false).forEach((t) => {
         const name = (t.name || t.therapistName || "").trim();
-        if (!name || seen.has(name.toLowerCase())) return;
-        seen.add(name.toLowerCase());
+        const canonicalKey = getCanonicalTherapistKey(name);
+        if (!name || !canonicalKey || seen.has(canonicalKey)) return;
+        seen.add(canonicalKey);
 
         const existing = CLINIC_THERAPISTS_ROSTER.find(
-          (c) => c.therapistName.toLowerCase() === name.toLowerCase()
+          (c) => getCanonicalTherapistKey(c.therapistName) === canonicalKey
         );
 
         roster.push({
@@ -372,8 +384,9 @@ export default function AvailabilityManagerPage({ therapists: propTherapists = [
     }
 
     CLINIC_THERAPISTS_ROSTER.forEach((c) => {
-      if (!seen.has(c.therapistName.toLowerCase())) {
-        seen.add(c.therapistName.toLowerCase());
+      const canonicalKey = getCanonicalTherapistKey(c.therapistName);
+      if (canonicalKey && !seen.has(canonicalKey)) {
+        seen.add(canonicalKey);
         roster.push(c);
       }
     });
@@ -499,7 +512,7 @@ export default function AvailabilityManagerPage({ therapists: propTherapists = [
       const rawSlots = s.recurring_slots || s.sessions || [];
       for (const slot of rawSlots) {
         const tRaw = slot.therapist_id || slot.therapistId || s.therapist_id || "";
-        const tClean = String(tRaw).replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "").trim().toLowerCase();
+        const tClean = getCanonicalTherapistKey(tRaw);
         if (!tClean) continue;
         if (!map[tClean]) map[tClean] = {};
 
@@ -982,10 +995,10 @@ export default function AvailabilityManagerPage({ therapists: propTherapists = [
               </span>
             </div>
 
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", maxHeight: 130, overflowY: "auto", padding: "2px 0" }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", padding: "2px 0" }}>
               {filteredTherapists.map((t) => {
                 const isSelected = t.therapistName === selectedTherapistName;
-                const cleanT = t.therapistName.replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "").trim().toLowerCase();
+                const cleanT = getCanonicalTherapistKey(t.therapistName);
                 let recurringSessionsCount = 0;
                 for (const d in recurringByTherapist[cleanT] || {}) {
                   recurringSessionsCount += (recurringByTherapist[cleanT][d] || []).length;

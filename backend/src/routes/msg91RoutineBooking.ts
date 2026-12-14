@@ -350,6 +350,38 @@ msg91RoutineBookingRouter.post("/", async (req: Request, res: Response) => {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       });
+
+      // C. Sync to 'webhookmessages' so WhatsApp Messages Admin page shows multi-session bookings
+      try {
+        await db.collection("webhookmessages").insertOne({
+          rawData: req.body,
+          receivedAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          phone: cleanPhone,
+          childName: childName,
+          parentName: parentName,
+          appointmentDate: routineRecord.appointmentDate,
+          appointmentTime: appointmentTime,
+          department: department,
+          service: department,
+          concern: selectedPackage,
+          assignedTherapist: therapistName,
+          assignedTherapistId: therapistId,
+          status: "confirmed",
+          paymentStatus: "PAID",
+          session_frequency: selectedPackage,
+          totalSessions: totalSessions,
+          sessionSchedule: sessionSchedule,
+          sessionScheduleText: sessionScheduleText,
+          feeCharged: feeCharged,
+          amount: feeCharged,
+          bookingSource: "whatsapp",
+          bookingId: uniqueBookingId,
+        });
+      } catch (whErr: any) {
+        console.warn("[msg91-routine-booking] Warning syncing webhookmessages:", whErr.message);
+      }
     }
 
     console.log(

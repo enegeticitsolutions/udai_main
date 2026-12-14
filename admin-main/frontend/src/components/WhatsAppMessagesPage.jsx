@@ -35,10 +35,32 @@ function formatTime(dateStr) {
   });
 }
 
+function isPlaceholderValue(val) {
+  const s = String(val ?? "").trim();
+  return !s || s === "—" || s === "Not specified" || s.startsWith("{{") || s.startsWith("@") || s.includes("{{");
+}
+
 function extractField(raw, ...keys) {
-  if (!raw) return "—";
-  for (const key of keys) {
-    if (raw[key] !== undefined && raw[key] !== null && raw[key] !== "") return String(raw[key]);
+  if (!raw || typeof raw !== "object") return "—";
+  const containers = [
+    raw,
+    raw.data,
+    raw.variables,
+    raw.payload,
+    raw.customer,
+    raw.contact,
+    raw.userDetails,
+    raw.data?.customer,
+    raw.data?.contact,
+  ].filter((c) => c && typeof c === "object");
+
+  for (const container of containers) {
+    for (const key of keys) {
+      const val = container[key];
+      if (val !== undefined && val !== null && !isPlaceholderValue(val)) {
+        return String(val).trim();
+      }
+    }
   }
   return "—";
 }
@@ -188,9 +210,12 @@ export default function WhatsAppMessagesPage() {
   const [cancelItem, setCancelItem] = useState(null);
   const [detailsItem, setDetailsItem] = useState(null);
 
-  // Search & Filter state
+  // Search, Filter & Pagination state
   const [searchQuery, setSearchQuery] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("All");
+  const [statusFilter, setStatusFilter] = useState("All");
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
 
   // Reschedule form state
   const [rescheduleDate, setRescheduleDate] = useState("");
@@ -253,6 +278,45 @@ export default function WhatsAppMessagesPage() {
       return res.ok;
     } catch {
       return false;
+    }
+  };
+
+  // Toggle individual session completion checkbox (persists to sessionSchedule in DB)
+  const handleToggleSessionCompleted = async (msg, sessionIndex) => {
+    const targetId = msg._id || msg.id;
+    if (!targetId) return;
+
+    const currentSchedule = getScheduleDays(msg);
+    if (!currentSchedule || currentSchedule.length === 0) return;
+
+    const updatedSchedule = currentSchedule.map((s, idx) => {
+      if (idx !== sessionIndex) return s;
+      const nextCompleted = !Boolean(s.completed);
+      return {
+        ...s,
+        completed: nextCompleted,
+        completedAt: nextCompleted ? new Date().toISOString() : null,
+      };
+    });
+
+    // Optimistic UI update for both table rows and open details modal
+    setMessages((prev) =>
+      prev.map((m) =>
+        (m._id || m.id) === targetId
+          ? { ...m, sessionSchedule: updatedSchedule }
+          : m
+      )
+    );
+    setDetailsItem((prev) =>
+      prev && (prev._id || prev.id) === targetId
+        ? { ...prev, sessionSchedule: updatedSchedule }
+        : prev
+    );
+
+    const ok = await patchMessage(targetId, { sessionSchedule: updatedSchedule });
+    if (!ok) {
+      // Revert if server update fails
+      fetchMessages();
     }
   };
 
@@ -414,12 +478,31 @@ export default function WhatsAppMessagesPage() {
         departmentFilter === "All" ||
         dept === departmentFilter;
 
-      return matchesSearch && matchesDept;
+      const rawStatus = String(msg.status || raw.status || "confirmed").toLowerCase();
+      const matchesStatus =
+        statusFilter === "All" ||
+        (statusFilter === "confirmed" && rawStatus.includes("confirm")) ||
+        (statusFilter === "pending" && rawStatus.includes("pend")) ||
+        (statusFilter === "cancelled" && rawStatus.includes("cancel"));
+
+      return matchesSearch && matchesDept && matchesStatus;
     });
-  }, [messages, searchQuery, departmentFilter]);
+  }, [messages, searchQuery, departmentFilter, statusFilter]);
+
+  // Reset to page 1 when filters change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, departmentFilter, statusFilter, pageSize]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredMessages.length / pageSize));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedMessages = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredMessages.slice(start, start + pageSize);
+  }, [filteredMessages, safePage, pageSize]);
 
   return (
-    <div style={{ padding: 0, position: "relative" }}>
+    <div style={{ padding: 0, position: "relative", width: "100%", maxWidth: "100%", boxSizing: "border-box" }}>
       {/* ── Toast Notification ────────────────────────────── */}
       {toastMessage && (
         <div
@@ -446,29 +529,29 @@ export default function WhatsAppMessagesPage() {
         </div>
       )}
 
-      {/* ── Header ───────────────────────────────────────── */}
+      {/* ── Compact Header ───────────────────────────────── */}
       <div
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          marginBottom: 20,
+          marginBottom: 12,
           flexWrap: "wrap",
-          gap: 10,
+          gap: 8,
         }}
       >
-        <div>
-          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: "#1a1a2e" }}>
-            📩 WhatsApp Messages
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#0f172a" }}>
+            📩 WhatsApp Bookings &amp; Messages
           </h2>
-          <p style={{ margin: "4px 0 0", fontSize: 13, color: "#888" }}>
-            Live webhook data from MSG91 — auto-refreshes every 5 seconds
-          </p>
+          <span style={{ fontSize: 12, color: "#64748b" }}>
+            Auto-refreshes every 5s
+          </span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           {lastRefresh && (
-            <span style={{ fontSize: 11, color: "#aaa" }}>
-              Last update: {lastRefresh.toLocaleTimeString("en-IN")}
+            <span style={{ fontSize: 11, color: "#94a3b8" }}>
+              Updated {lastRefresh.toLocaleTimeString("en-IN")}
             </span>
           )}
           <span
@@ -476,20 +559,20 @@ export default function WhatsAppMessagesPage() {
               display: "inline-flex",
               alignItems: "center",
               gap: 5,
-              padding: "4px 12px",
+              padding: "3px 10px",
               borderRadius: 20,
-              fontSize: 12,
+              fontSize: 11.5,
               fontWeight: 600,
-              background: error ? "#f8d7da" : "#d4edda",
-              color: error ? "#721c24" : "#155724",
+              background: error ? "#fee2e2" : "#dcfce7",
+              color: error ? "#991b1b" : "#166534",
             }}
           >
             <span
               style={{
-                width: 7,
-                height: 7,
+                width: 6,
+                height: 6,
                 borderRadius: "50%",
-                background: error ? "#dc3545" : "#28a745",
+                background: error ? "#dc2626" : "#16a34a",
                 display: "inline-block",
               }}
             />
@@ -498,31 +581,28 @@ export default function WhatsAppMessagesPage() {
           <button
             onClick={fetchMessages}
             style={{
-              padding: "6px 16px",
+              padding: "5px 12px",
               borderRadius: 8,
-              border: "1px solid #d0d5dd",
+              border: "1px solid #cbd5e1",
               background: "#fff",
               cursor: "pointer",
-              fontSize: 13,
-              fontWeight: 500,
-              color: "#344054",
-              transition: "background 0.2s",
+              fontSize: 12,
+              fontWeight: 600,
+              color: "#334155",
             }}
-            onMouseEnter={(e) => (e.target.style.background = "#f2f4f7")}
-            onMouseLeave={(e) => (e.target.style.background = "#fff")}
           >
             ↻ Refresh
           </button>
         </div>
       </div>
 
-      {/* ── Stats Row ────────────────────────────────────── */}
+      {/* ── Compact Stats Row (4 cards in single row) ─────── */}
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
-          gap: 12,
-          marginBottom: 20,
+          gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+          gap: 10,
+          marginBottom: 12,
         }}
       >
         {[
@@ -565,35 +645,36 @@ export default function WhatsAppMessagesPage() {
             key={stat.label}
             style={{
               background: stat.bg,
-              borderRadius: 12,
-              padding: "14px 16px",
+              borderRadius: 10,
+              padding: "10px 12px",
               display: "flex",
               alignItems: "center",
-              gap: 12,
+              gap: 10,
+              minWidth: 0,
             }}
           >
-            <span style={{ fontSize: 24 }}>{stat.icon}</span>
-            <div>
-              <div style={{ fontSize: 20, fontWeight: 700, color: stat.accent }}>{stat.value}</div>
-              <div style={{ fontSize: 11, color: "#666", fontWeight: 500 }}>{stat.label}</div>
+            <span style={{ fontSize: 20, flexShrink: 0 }}>{stat.icon}</span>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 17, fontWeight: 700, color: stat.accent, lineHeight: 1.1 }}>{stat.value}</div>
+              <div style={{ fontSize: 11, color: "#475569", fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{stat.label}</div>
             </div>
           </div>
         ))}
       </div>
 
       {/* ── Search & Filter Controls ──────────────────────── */}
-      <div style={{ display: "flex", gap: "12px", marginBottom: "16px", flexWrap: "wrap", alignItems: "center" }}>
+      <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap", alignItems: "center" }}>
         <input
           type="text"
           placeholder="Search child, phone, department..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           style={{
-            padding: "8px 12px",
+            padding: "7px 12px",
             borderRadius: 8,
-            border: "1px solid #d0d5dd",
-            fontSize: 13,
-            minWidth: 240,
+            border: "1px solid #cbd5e1",
+            fontSize: 12.5,
+            minWidth: 200,
             flex: 1,
           }}
         />
@@ -601,22 +682,56 @@ export default function WhatsAppMessagesPage() {
           value={departmentFilter}
           onChange={(e) => setDepartmentFilter(e.target.value)}
           style={{
-            padding: "8px 12px",
+            padding: "7px 10px",
             borderRadius: 8,
-            border: "1px solid #d0d5dd",
-            fontSize: 13,
+            border: "1px solid #cbd5e1",
+            fontSize: 12.5,
             background: "#fff",
             cursor: "pointer",
-            minWidth: 220,
           }}
         >
           <option value="All">All Departments</option>
-          <option value="Child and Parental Counselling">Child and Parental Counselling</option>
+          <option value="Child and Parental Counselling">Child &amp; Parental Counselling</option>
           <option value="OT">OT</option>
           <option value="Speech Therapy">Speech Therapy</option>
           <option value="Physiotherapy">Physiotherapy</option>
           <option value="Special Educator">Special Education</option>
           <option value="Physical Therapy">Physical Therapy</option>
+        </select>
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          style={{
+            padding: "7px 10px",
+            borderRadius: 8,
+            border: "1px solid #cbd5e1",
+            fontSize: 12.5,
+            background: "#fff",
+            cursor: "pointer",
+          }}
+        >
+          <option value="All">All Statuses</option>
+          <option value="confirmed">Confirmed</option>
+          <option value="pending">Pending</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+        <select
+          value={pageSize}
+          onChange={(e) => setPageSize(Number(e.target.value))}
+          style={{
+            padding: "7px 10px",
+            borderRadius: 8,
+            border: "1px solid #cbd5e1",
+            fontSize: 12.5,
+            background: "#fff",
+            cursor: "pointer",
+          }}
+          title="Rows per page"
+        >
+          <option value={10}>10 / page</option>
+          <option value={15}>15 / page</option>
+          <option value={25}>25 / page</option>
+          <option value={50}>50 / page</option>
         </select>
       </div>
 
@@ -650,37 +765,52 @@ export default function WhatsAppMessagesPage() {
           {messages.length === 0 ? "No webhook messages received yet. Send a WhatsApp message to see data here." : "No messages match your filter."}
         </div>
       ) : (
-        <div style={{ overflowX: "auto", borderRadius: 10, border: "1px solid #e5e7eb", background: "#fff" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+        <div style={{ borderRadius: 10, border: "1px solid #e2e8f0", background: "#fff", overflow: "visible" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5, tableLayout: "fixed" }}>
             <thead>
-              <tr style={{ background: "#f9fafb", textAlign: "left" }}>
-                <th style={thStyle}>#</th>
-                <th style={thStyle}>Phone Number</th>
-                <th style={thStyle}>Child &amp; Parent</th>
-                <th style={{ ...thStyle, textAlign: "center" }}>Age</th>
-                <th style={thStyle}>Service / Concern</th>
-                <th style={{ ...thStyle, textAlign: "center" }}>Session Freq</th>
-                <th style={{ ...thStyle, textAlign: "center" }}>Sessions</th>
-                <th style={{ ...thStyle, textAlign: "center" }}>Fee</th>
-                <th style={thStyle}>Date &amp; Slot</th>
-                <th style={{ ...thStyle, textAlign: "center" }}>Payment</th>
-                <th style={thStyle}>Status</th>
-                <th style={{ ...thStyle, textAlign: "center", width: 70 }}>Actions</th>
+              <tr style={{ background: "#f8fafc", textAlign: "left" }}>
+                <th style={{ ...thStyle, width: 38, textAlign: "center" }}>#</th>
+                <th style={{ ...thStyle, width: "20%" }}>Patient &amp; Phone</th>
+                <th style={{ ...thStyle, width: "15%" }}>Service</th>
+                <th style={{ ...thStyle, width: "12%", textAlign: "center" }}>Sessions</th>
+                <th style={{ ...thStyle, width: 68, textAlign: "center" }}>Fee</th>
+                <th style={{ ...thStyle, width: "24%" }}>Schedule &amp; Checklist</th>
+                <th style={{ ...thStyle, width: 105, textAlign: "center" }}>Status</th>
+                <th style={{ ...thStyle, width: 52, textAlign: "center" }}>•••</th>
               </tr>
             </thead>
             <tbody>
-              {filteredMessages.map((msg, idx) => {
+              {paginatedMessages.map((msg, idx) => {
+                const rowNum = (safePage - 1) * pageSize + idx + 1;
                 const raw = msg.rawData || {};
                 const field = (...keys) => {
                   for (const k of keys) {
-                    if (msg[k] !== undefined && msg[k] !== null && msg[k] !== "") return String(msg[k]);
+                    if (msg[k] !== undefined && msg[k] !== null && !isPlaceholderValue(msg[k])) return String(msg[k]).trim();
                   }
                   return extractField(raw, ...keys);
                 };
 
-                const childName = field("childName", "child_name", "name", "patientName");
-                const parentName = field("parentName", "parent_name", "parent", "guardianName");
                 const phone = field("phone", "customerNumber", "phoneNumber", "phone_number", "from", "sender");
+                let childName = field("childName", "child_name", "patientName", "patient_name", "name", "full_name", "fullName", "customerName", "profileName");
+                let parentName = field("parentName", "parent_name", "parent", "guardianName", "customerName", "profileName");
+
+                // Fallback: if this row had "Not specified", look up known name for same phone from other records
+                if (isPlaceholderValue(childName) && phone !== "—") {
+                  const last10 = phone.replace(/\D/g, "").slice(-10);
+                  if (last10.length === 10) {
+                    const namedPeer = messages.find((m) => {
+                      const mPhone = String(m.phone || m.phoneNumber || m.rawData?.customerNumber || "").replace(/\D/g, "").slice(-10);
+                      return mPhone === last10 && !isPlaceholderValue(m.childName || m.rawData?.childName || m.rawData?.patientName);
+                    });
+                    if (namedPeer) {
+                      childName = namedPeer.childName || namedPeer.rawData?.childName || namedPeer.rawData?.patientName || childName;
+                      if (isPlaceholderValue(parentName)) {
+                        parentName = namedPeer.parentName || namedPeer.rawData?.parentName || parentName;
+                      }
+                    }
+                  }
+                }
+
                 const statusVal = msg.status || raw.status || "confirmed";
                 const isMenuOpen = openMenuId === (msg._id || idx);
 
@@ -720,9 +850,16 @@ export default function WhatsAppMessagesPage() {
                   field("session_frequency", "sessionFrequency", "frequency", "package");
                 const sessionFreq = rawFreq && rawFreq !== "—" ? rawFreq : "Single Session";
 
-                const totalSessions = msg.totalSessions ?? raw.totalSessions ?? (
-                  sessionFreq.includes("3") ? 3 : sessionFreq.includes("2") ? 2 : 1
+                const sDays = getScheduleDays(msg);
+                const totalSessions = Math.max(
+                  Number(
+                    msg.totalSessions ?? raw.totalSessions ?? (
+                      sessionFreq.includes("3") ? 3 : sessionFreq.includes("2") ? 2 : 1
+                    )
+                  ) || 1,
+                  sDays.length
                 );
+                const completedCount = sDays.filter((s) => Boolean(s.completed)).length;
 
                 const rawFee = msg.feeCharged ?? msg.amount ?? raw.feeCharged ?? raw.amount;
                 const isCounsel = serviceOrConcern.includes("Counsel");
@@ -732,41 +869,44 @@ export default function WhatsAppMessagesPage() {
                   ? (totalSessions === 3 ? 4500 : totalSessions === 2 ? 3000 : 1500)
                   : (totalSessions === 3 ? 2400 : totalSessions === 2 ? 1600 : 800);
 
+                const ageVal = field("age", "child_age", "patientAge");
+                const hasAge = ageVal !== "—" && ageVal !== "0";
+
                 return (
                   <tr
                     key={msg._id || idx}
                     style={{
-                      borderBottom: "1px solid #f0f0f0",
+                      borderBottom: "1px solid #f1f5f9",
                       background: idx % 2 === 0 ? "#fff" : "#fafbfc",
                       transition: "background 0.15s",
                     }}
                     onMouseEnter={(e) => (e.currentTarget.style.background = "#f0f4ff")}
                     onMouseLeave={(e) => (e.currentTarget.style.background = idx % 2 === 0 ? "#fff" : "#fafbfc")}
                   >
-                    <td style={tdStyle}>{idx + 1}</td>
-                    <td style={{ ...tdStyle, fontWeight: 600, fontFamily: "monospace", letterSpacing: 0.5 }}>
-                      {phone}
-                    </td>
+                    <td style={{ ...tdStyle, textAlign: "center", color: "#64748b", fontWeight: 600 }}>{rowNum}</td>
 
-                    {/* ── Combined Child & Parent with [New] / [Returning] tag ── */}
-                    <td style={tdStyle}>
-                      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                        <span style={{ fontWeight: 600, color: "#1e293b", fontSize: 13.5 }}>
+                    {/* ── Patient & Phone (Compact) ── */}
+                    <td style={{ ...tdStyle, overflow: "hidden" }}>
+                      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
+                        <span style={{ fontWeight: 700, color: "#0f172a", fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "100%" }}>
                           {childName !== "—" ? childName : "N/A"}
                         </span>
+                        {hasAge && (
+                          <span style={{ fontSize: 10.5, color: "#64748b", fontWeight: 600 }}>
+                            ({ageVal}y)
+                          </span>
+                        )}
                         {isFirstTime && (
                           <span
                             style={{
-                              fontSize: 10.5,
+                              fontSize: 10,
                               fontWeight: 700,
-                              padding: "1px 6px",
+                              padding: "1px 5px",
                               borderRadius: 4,
                               background: "#ecfdf5",
                               color: "#047857",
                               border: "1px solid #a7f3d0",
-                              letterSpacing: 0.2,
                             }}
-                            title="First-time Patient"
                           >
                             New
                           </span>
@@ -774,129 +914,193 @@ export default function WhatsAppMessagesPage() {
                         {isReturning && (
                           <span
                             style={{
-                              fontSize: 10.5,
+                              fontSize: 10,
                               fontWeight: 600,
-                              padding: "1px 6px",
+                              padding: "1px 5px",
                               borderRadius: 4,
                               background: "#f1f5f9",
                               color: "#64748b",
                               border: "1px solid #e2e8f0",
-                              letterSpacing: 0.2,
                             }}
-                            title="Returning Patient"
                           >
                             Returning
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
-                        {parentName !== "—" ? parentName : "Parent: —"}
+                      <div style={{ fontSize: 11, color: "#64748b", marginTop: 2, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontFamily: "monospace", fontWeight: 600, color: "#334155" }}>{phone}</span>
+                        {parentName !== "—" && <span>• {parentName}</span>}
                       </div>
                     </td>
 
-                    {/* ── Age ── */}
-                    <td style={{ ...tdStyle, textAlign: "center", fontWeight: 500, color: "#334155" }}>
-                      {field("age", "child_age", "patientAge")}
-                    </td>
-
                     {/* ── Service / Concern ── */}
-                    <td style={{ ...tdStyle, maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <td style={{ ...tdStyle, overflow: "hidden" }}>
                       <span
                         style={{
-                          fontWeight: 500,
+                          fontWeight: 600,
                           color: "#334155",
                           background: "#f8fafc",
-                          padding: "2px 8px",
+                          padding: "2px 7px",
                           borderRadius: 6,
                           border: "1px solid #e2e8f0",
-                          fontSize: 12,
+                          fontSize: 11.5,
                           display: "inline-block",
+                          maxWidth: "100%",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
                         }}
                         title={serviceOrConcern}
                       >
-                        {serviceOrConcern !== "—" ? serviceOrConcern : "General Consultation"}
+                        {serviceOrConcern !== "—" ? serviceOrConcern : "General"}
                       </span>
                     </td>
 
-                    {/* ── Session Freq ── */}
-                    <td style={{ ...tdStyle, textAlign: "center", whiteSpace: "nowrap" }}>
-                      <span
+                    {/* ── Sessions & Frequency ── */}
+                    <td style={{ ...tdStyle, textAlign: "center" }}>
+                      <div
                         style={{
                           display: "inline-block",
-                          padding: "2px 8px",
+                          padding: "2px 7px",
                           borderRadius: 6,
-                          fontSize: 12,
-                          fontWeight: 500,
-                          background: sessionFreq.includes("3") ? "#eff6ff" : sessionFreq.includes("2") ? "#f5f3ff" : "#f8fafc",
-                          color: sessionFreq.includes("3") ? "#1d4ed8" : sessionFreq.includes("2") ? "#6d28d9" : "#475569",
+                          fontSize: 11,
+                          fontWeight: 600,
+                          background: totalSessions >= 3 ? "#eff6ff" : totalSessions === 2 ? "#f5f3ff" : "#f8fafc",
+                          color: totalSessions >= 3 ? "#1d4ed8" : totalSessions === 2 ? "#6d28d9" : "#475569",
                           border: "1px solid",
-                          borderColor: sessionFreq.includes("3") ? "#bfdbfe" : sessionFreq.includes("2") ? "#ddd6fe" : "#e2e8f0",
+                          borderColor: totalSessions >= 3 ? "#bfdbfe" : totalSessions === 2 ? "#ddd6fe" : "#e2e8f0",
                         }}
                       >
-                        {sessionFreq}
-                      </span>
-                    </td>
-
-                    {/* ── Sessions ── */}
-                    <td style={{ ...tdStyle, textAlign: "center", fontWeight: 600, color: "#334155" }}>
-                      {totalSessions}
+                        {totalSessions > 1 ? `${totalSessions} Sessions` : "1 Session"}
+                      </div>
+                      {sDays.length > 0 && (
+                        <div
+                          style={{
+                            marginTop: 3,
+                            fontSize: 10,
+                            fontWeight: 700,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            display: "inline-block",
+                            background:
+                              completedCount === sDays.length
+                                ? "#dcfce7"
+                                : completedCount > 0
+                                ? "#dbeafe"
+                                : "#fef3c7",
+                            color:
+                              completedCount === sDays.length
+                                ? "#15803d"
+                                : completedCount > 0
+                                ? "#1d4ed8"
+                                : "#b45309",
+                          }}
+                          title={`${completedCount} completed, ${sDays.length - completedCount} remaining`}
+                        >
+                          {completedCount}/{sDays.length} Done
+                        </div>
+                      )}
                     </td>
 
                     {/* ── Fee ── */}
-                    <td style={{ ...tdStyle, textAlign: "center", fontWeight: 700, color: "#0f172a", fontSize: 13 }}>
+                    <td style={{ ...tdStyle, textAlign: "center", fontWeight: 700, color: "#0f172a", fontSize: 12.5 }}>
                       ₹{feeCharged}
                     </td>
 
-                    {/* ── Date & Slot ── */}
-                    <td style={{ ...tdStyle, minWidth: 155, fontSize: 12.5, color: "#334155" }}>
-                      <div>{apptDate !== "—" ? apptDate : "—"}</div>
-                      {apptTime !== "—" && (
-                        <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 1 }}>
-                          🕒 {apptTime}
+                    {/* ── Schedule & Checklist ── */}
+                    <td style={{ ...tdStyle, fontSize: 11.5, color: "#334155" }}>
+                      {sDays.length <= 1 ? (
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <div>
+                            <div style={{ fontWeight: 600 }}>{apptDate !== "—" ? apptDate : "—"}</div>
+                            {apptTime !== "—" && (
+                              <div style={{ fontSize: 11, color: "#64748b" }}>🕒 {apptTime}</div>
+                            )}
+                          </div>
+                          {sDays.length === 1 && (
+                            <label
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                cursor: "pointer",
+                                padding: "2px 6px",
+                                borderRadius: 5,
+                                background: sDays[0].completed ? "#dcfce7" : "#f8fafc",
+                                border: sDays[0].completed ? "1px solid #86efac" : "1px solid #e2e8f0",
+                                color: sDays[0].completed ? "#15803d" : "#475569",
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                              }}
+                              title={sDays[0].completed ? "Session completed (click to uncheck)" : "Mark session as completed"}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(sDays[0].completed)}
+                                onChange={() => handleToggleSessionCompleted(msg, 0)}
+                                style={{ cursor: "pointer", accentColor: "#16a34a", margin: 0 }}
+                              />
+                              <span>{sDays[0].completed ? "Done" : "Mark"}</span>
+                            </label>
+                          )}
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                          {sDays.map((s, sIdx) => {
+                            const isDone = Boolean(s.completed);
+                            const shortDate = s.date ? String(s.date).slice(5) : "";
+                            return (
+                              <label
+                                key={sIdx}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                  cursor: "pointer",
+                                  color: isDone ? "#15803d" : "#334155",
+                                  textDecoration: isDone ? "line-through" : "none",
+                                  opacity: isDone ? 0.8 : 1,
+                                  fontSize: 11,
+                                }}
+                                title={isDone ? "Session completed (click to uncheck)" : "Mark session as completed"}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={isDone}
+                                  onChange={() => handleToggleSessionCompleted(msg, sIdx)}
+                                  style={{ cursor: "pointer", accentColor: "#16a34a", margin: 0 }}
+                                />
+                                <span>
+                                  S{s.sessionNumber || sIdx + 1}: {shortDate} {s.day ? `(${s.day})` : ""} • {s.time}
+                                </span>
+                              </label>
+                            );
+                          })}
                         </div>
                       )}
-                      {(() => {
-                        const sDays = getScheduleDays(msg);
-                        if (sDays.length <= 1) return null;
-                        return (
-                          <div style={{ marginTop: 4, padding: "3px 6px", background: "#f8fafc", borderRadius: 4, border: "1px solid #e2e8f0", fontSize: 11 }}>
-                            <span style={{ fontWeight: 600, color: "#4338ca", display: "block", marginBottom: 2 }}>
-                              📅 All {sDays.length} Days:
-                            </span>
-                            {sDays.map((s, sIdx) => (
-                              <div key={sIdx} style={{ color: "#475569", whiteSpace: "nowrap" }}>
-                                D{s.sessionNumber}: {s.date.slice(5)} {s.day ? `(${s.day})` : ""} {s.time}
-                              </div>
-                            ))}
-                          </div>
-                        );
-                      })()}
                     </td>
 
-                    {/* ── Payment (Paid or Blank) ── */}
+                    {/* ── Status & Payment ── */}
                     <td style={{ ...tdStyle, textAlign: "center" }}>
-                      {isPaid ? (
-                        <span
-                          style={{
-                            display: "inline-block",
-                            padding: "2px 8px",
-                            borderRadius: 6,
-                            fontSize: 12,
-                            fontWeight: 600,
-                            background: "#ecfdf5",
-                            color: "#065f46",
-                            border: "1px solid #a7f3d0",
-                          }}
-                        >
-                          Paid
-                        </span>
-                      ) : (
-                        <span style={{ color: "#94a3b8" }}>—</span>
-                      )}
+                      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3 }}>
+                        {getStatusBadge(statusVal)}
+                        {isPaid && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 700,
+                              padding: "1px 6px",
+                              borderRadius: 4,
+                              background: "#ecfdf5",
+                              color: "#065f46",
+                              border: "1px solid #a7f3d0",
+                            }}
+                          >
+                            Paid
+                          </span>
+                        )}
+                      </div>
                     </td>
-
-                    {/* ── Status ── */}
-                    <td style={tdStyle}>{getStatusBadge(statusVal)}</td>
 
                     {/* ── Actions (3-dots) ── */}
                     <td style={{ ...tdStyle, textAlign: "center", position: "relative" }}>
@@ -1022,6 +1226,70 @@ export default function WhatsAppMessagesPage() {
               })}
             </tbody>
           </table>
+
+          {/* ── Pagination Footer ─────────────────────────────── */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "10px 14px",
+              borderTop: "1px solid #e2e8f0",
+              background: "#f8fafc",
+              fontSize: 12,
+              color: "#475569",
+              flexWrap: "wrap",
+              gap: 8,
+            }}
+          >
+            <div>
+              Showing{" "}
+              <strong>
+                {filteredMessages.length === 0 ? 0 : (safePage - 1) * pageSize + 1}–
+                {Math.min(safePage * pageSize, filteredMessages.length)}
+              </strong>{" "}
+              of <strong>{filteredMessages.length}</strong> records
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "1px solid #cbd5e1",
+                  background: safePage <= 1 ? "#f1f5f9" : "#fff",
+                  color: safePage <= 1 ? "#94a3b8" : "#334155",
+                  cursor: safePage <= 1 ? "not-allowed" : "pointer",
+                  fontWeight: 600,
+                  fontSize: 12,
+                }}
+              >
+                ◀ Prev
+              </button>
+              <span style={{ fontWeight: 600, padding: "0 6px" }}>
+                Page {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "1px solid #cbd5e1",
+                  background: safePage >= totalPages ? "#f1f5f9" : "#fff",
+                  color: safePage >= totalPages ? "#94a3b8" : "#334155",
+                  cursor: safePage >= totalPages ? "not-allowed" : "pointer",
+                  fontWeight: 600,
+                  fontSize: 12,
+                }}
+              >
+                Next ▶
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1185,39 +1453,66 @@ export default function WhatsAppMessagesPage() {
             {(() => {
               const modalSchedule = getScheduleDays(detailsItem);
               const modalTotal = modalSchedule.length;
+              const modalDone = modalSchedule.filter((s) => Boolean(s.completed)).length;
               return (
                 <div style={{ marginTop: 14, padding: 12, background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                     <strong style={{ color: "#1e293b", fontSize: 13 }}>
-                      📅 Total Days &amp; Timings ({modalTotal} {modalTotal === 1 ? "Day" : "Days"})
+                      📅 Session Checklist ({modalDone}/{modalTotal} Done • {modalTotal - modalDone} Remaining)
                     </strong>
                     <span style={{ fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 6, background: modalTotal > 1 ? "#eff6ff" : "#f1f5f9", color: modalTotal > 1 ? "#1d4ed8" : "#475569" }}>
-                      {detailsItem.session_frequency || (modalTotal > 1 ? `${modalTotal} Days / Week` : "Single Session")}
+                      {detailsItem.session_frequency || (modalTotal > 1 ? `${modalTotal} Sessions` : "Single Session")}
                     </span>
                   </div>
                   <div style={{ display: "grid", gap: 6 }}>
-                    {modalSchedule.map((s, sIdx) => (
-                      <div
-                        key={sIdx}
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          padding: "6px 10px",
-                          background: "#fff",
-                          borderRadius: 6,
-                          border: "1px solid #e2e8f0",
-                          fontSize: 12.5,
-                        }}
-                      >
-                        <span style={{ fontWeight: 600, color: "#334155" }}>
-                          🗓️ Day {s.sessionNumber}: {s.date} {s.day ? `(${s.day})` : ""}
-                        </span>
-                        <span style={{ fontWeight: 700, color: "#4338ca" }}>
-                          🕒 {s.time}
-                        </span>
-                      </div>
-                    ))}
+                    {modalSchedule.map((s, sIdx) => {
+                      const isDone = Boolean(s.completed);
+                      return (
+                        <label
+                          key={sIdx}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            padding: "7px 10px",
+                            background: isDone ? "#f0fdf4" : "#fff",
+                            borderRadius: 6,
+                            border: isDone ? "1px solid #bbf7d0" : "1px solid #e2e8f0",
+                            fontSize: 12.5,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <span style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, color: isDone ? "#15803d" : "#334155", textDecoration: isDone ? "line-through" : "none" }}>
+                            <input
+                              type="checkbox"
+                              checked={isDone}
+                              onChange={() => handleToggleSessionCompleted(detailsItem, sIdx)}
+                              style={{ cursor: "pointer", accentColor: "#16a34a", width: 15, height: 15 }}
+                            />
+                            <span>
+                              🗓️ Session {s.sessionNumber || sIdx + 1}: {s.date} {s.day ? `(${s.day})` : ""}
+                            </span>
+                          </span>
+                          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span style={{ fontWeight: 700, color: "#4338ca" }}>
+                              🕒 {s.time}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 700,
+                                padding: "2px 6px",
+                                borderRadius: 4,
+                                background: isDone ? "#dcfce7" : "#fef3c7",
+                                color: isDone ? "#15803d" : "#b45309",
+                              }}
+                            >
+                              {isDone ? "✓ Done" : "Pending"}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -1247,18 +1542,19 @@ export default function WhatsAppMessagesPage() {
 }
 
 const thStyle = {
-  padding: "11px 14px",
-  fontSize: 12,
-  fontWeight: 600,
-  color: "#667085",
+  padding: "9px 10px",
+  fontSize: 10.5,
+  fontWeight: 700,
+  color: "#64748b",
   textTransform: "uppercase",
-  letterSpacing: 0.6,
-  borderBottom: "2px solid #e5e7eb",
+  letterSpacing: 0.4,
+  borderBottom: "2px solid #e2e8f0",
+  whiteSpace: "nowrap",
 };
 
 const tdStyle = {
-  padding: "11px 14px",
-  color: "#333",
+  padding: "8px 10px",
+  color: "#334155",
   verticalAlign: "middle",
 };
 

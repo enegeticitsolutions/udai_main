@@ -515,6 +515,32 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
     try {
         const rawBody = (req.body ?? {});
         const nestedData = (rawBody.data ?? rawBody.payload ?? rawBody.variables ?? {});
+        // 0. Guard against cancelled / failed order webhooks hitting the booking endpoint
+        const rawEventStatus = String(rawBody.event ||
+            rawBody.status ||
+            rawBody.order_status ||
+            rawBody.payment_status ||
+            nestedData.event ||
+            nestedData.status ||
+            nestedData.order_status ||
+            nestedData.payment_status ||
+            "").toLowerCase().trim();
+        if (rawEventStatus &&
+            (rawEventStatus.includes("cancel") ||
+                rawEventStatus.includes("fail") ||
+                rawEventStatus.includes("reject") ||
+                rawEventStatus.includes("declin") ||
+                rawEventStatus.includes("expir") ||
+                rawEventStatus.includes("abandon"))) {
+            console.warn(`[MSG91 Booking] Ignored cancelled/failed payload (status="${rawEventStatus}") — NOT creating booking.`);
+            return res.status(200).json({
+                success: false,
+                booking_confirmed: false,
+                payment_confirmed: false,
+                status: "cancelled",
+                message: "Order cancelled or failed; booking not created.",
+            });
+        }
         // Extract phone to clean last 10 digits
         const rawCandidatePhone = rawBody.phoneNumber ||
             rawBody.customerNumber ||
@@ -1084,6 +1110,9 @@ export async function lookupPmsChildSchedule(db, rawPhoneInput) {
     }
     // 2. Query PMS Admin Endpoints (local and production) to ensure live sync with Admin Panel
     const pmsApiUrls = [
+        "http://127.0.0.1:5010/api/schedules",
+        "http://localhost:5010/api/schedules",
+        "https://pms.udairehab.org/api/schedules",
         "http://127.0.0.1:5003/api/schedules",
         "http://localhost:5003/api/schedules",
         "https://pms.datamoshtechnologies.com/api/schedules",
@@ -2175,8 +2204,8 @@ async function handleCustomSlots(req, res) {
             therapy_type: department,
             therapistName: therapistName,
             therapistId: therapistId,
-            status: "CONFIRMED",
-            bookingStatus: "confirmed",
+            status: "pending_payment",
+            bookingStatus: "pending_payment",
             paymentStatus: "pending",
             totalSessions: requestedCount,
             sessionSchedule: sessionSchedule,
@@ -2212,6 +2241,38 @@ async function handleCustomSlots(req, res) {
         }
         catch (saveErr) {
             console.warn("[custom-slots-handler] Warning saving appointments:", saveErr.message);
+        }
+        // Sync to 'webhookmessages' so WhatsApp Messages Admin page displays multi-session custom slot bookings
+        try {
+            await db.collection("webhookmessages").insertOne({
+                rawData: req.body,
+                receivedAt: new Date(),
+                createdAt: new Date(),
+                updatedAt: new Date(),
+                phone: cleanPhone,
+                childName: childName,
+                parentName: parentName,
+                appointmentDate: bookingRecord.appointmentDate,
+                appointmentTime: bookingRecord.appointmentTime,
+                department: department,
+                service: department,
+                concern: bookingRecord.selectedPackage,
+                assignedTherapist: therapistName,
+                assignedTherapistId: therapistId,
+                status: "pending_payment",
+                paymentStatus: "pending",
+                session_frequency: bookingRecord.selectedPackage,
+                totalSessions: requestedCount,
+                sessionSchedule: sessionSchedule,
+                sessionScheduleText: routineSummary,
+                feeCharged: totalPayable,
+                amount: totalPayable,
+                bookingSource: "whatsapp",
+                bookingId: uniqueBookingId,
+            });
+        }
+        catch (whErr) {
+            console.warn("[custom-slots-handler] Warning syncing webhookmessages:", whErr.message);
         }
         // 9. Return JSON matching user specifications
         return res.status(200).json({

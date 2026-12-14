@@ -830,6 +830,7 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
       paymentStatus,
       paymentMode,
       transactionId,
+      sessionSchedule,
     } = req.body;
 
     const updateData = {};
@@ -845,6 +846,7 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
     if (paymentStatus !== undefined) updateData.paymentStatus = paymentStatus;
     if (paymentMode !== undefined) updateData.paymentMode = paymentMode;
     if (transactionId !== undefined) updateData.transactionId = transactionId;
+    if (Array.isArray(sessionSchedule)) updateData.sessionSchedule = sessionSchedule;
     updateData.updatedAt = new Date();
 
     const result = await db.collection("webhookmessages").findOneAndUpdate(filter, { $set: updateData }, { returnDocument: "after" });
@@ -868,6 +870,7 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
               ...(appointmentTime ? { appointmentTime } : {}),
               ...(assignedTherapist ? { therapistName: assignedTherapist } : {}),
               ...(transactionId ? { transactionId } : {}),
+              ...(Array.isArray(sessionSchedule) ? { sessionSchedule } : {}),
               updatedAt: new Date().toISOString(),
             },
           }

@@ -1,10 +1,11 @@
 [
   {
     "id": "user_superadmin",
-    "name": "Super Administrator",
     "email": "superadmin@udai.in",
+    "createdAt": "2026-09-05T19:50:00.000Z",
+    "isActive": true,
+    "name": "Super Administrator",
     "password": "SuperAdmin@123",
-    "role": "super_admin",
     "permissions": [
       "Dashboard",
       "Admin Management",
@@ -24,15 +25,15 @@
       "Reports / Analytics",
       "Settings"
     ],
-    "isActive": true,
-    "createdAt": "2026-09-05T19:50:00.000Z"
+    "role": "super_admin"
   },
   {
     "id": "user_admin1",
-    "name": "Admin One",
     "email": "admin1@udai.in",
+    "createdAt": "2026-09-05T19:50:00.000Z",
+    "isActive": true,
+    "name": "Admin One",
     "password": "111111",
-    "role": "admin",
     "permissions": [
       "Dashboard",
       "WhatsApp Appointments",
@@ -51,44 +52,44 @@
       "Reports / Analytics",
       "Settings"
     ],
-    "isActive": true,
-    "createdAt": "2026-09-05T19:50:00.000Z"
+    "role": "admin"
   },
   {
     "id": "user_admin2",
-    "name": "Admin Two",
     "email": "admin2@udai.in",
+    "createdAt": "2026-09-05T19:50:00.000Z",
+    "isActive": true,
+    "name": "Admin Two",
     "password": "222222",
-    "role": "editor",
     "permissions": [
       "WhatsApp Appointments",
       "WhatsApp Messages",
       "Therapist Management",
       "Availability Manager"
     ],
-    "isActive": true,
-    "createdAt": "2026-09-05T19:50:00.000Z"
+    "role": "editor"
   },
   {
     "id": "user_admin3",
-    "name": "Admin Three",
     "email": "admin3@udai.in",
+    "createdAt": "2026-09-05T19:50:00.000Z",
+    "isActive": true,
+    "name": "Admin Three",
     "password": "333333",
-    "role": "finance",
     "permissions": [
       "Orders / Purchases",
       "Donations",
       "Reports / Analytics"
     ],
-    "isActive": true,
-    "createdAt": "2026-09-05T19:50:00.000Z"
+    "role": "finance"
   },
   {
     "id": "user_1788633043099",
-    "name": "Shubham",
     "email": "tripathishubh0099@gmail.com",
+    "createdAt": "2026-09-05T18:30:43.099Z",
+    "isActive": true,
+    "name": "Shubham",
     "password": "123456",
-    "role": "admin",
     "permissions": [
       "Dashboard",
       "WhatsApp Messages",
@@ -106,15 +107,15 @@
       "Reports / Analytics",
       "Settings"
     ],
-    "isActive": true,
-    "createdAt": "2026-09-05T18:30:43.099Z"
+    "role": "admin"
   },
   {
     "id": "user_1789207851002",
-    "name": "dimple",
     "email": "vermadimple825@gmail.com",
+    "createdAt": "2026-09-12T10:10:51.002Z",
+    "isActive": true,
+    "name": "dimple",
     "password": "123456",
-    "role": "admin",
     "permissions": [
       "Dashboard",
       "WhatsApp Messages",
@@ -133,7 +134,6 @@
       "Reports / Analytics",
       "Settings"
     ],
-    "isActive": true,
-    "createdAt": "2026-09-12T10:10:51.002Z"
+    "role": "admin"
   }
 ]

@@ -128,7 +128,7 @@ export default function DonationsPage({ donations = [] }) {
   const [sortBy, setSortBy] = useState("newest");
   const [amountFilter, setAmountFilter] = useState("all");
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 12;
+  const pageSize = 10;
 
   // Filter out any shop/product purchase orders so only genuine philanthropic donations are processed
   const pureDonations = useMemo(() => {
@@ -248,30 +248,30 @@ export default function DonationsPage({ donations = [] }) {
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "14px", width: "100%", maxWidth: "100%", boxSizing: "border-box" }}>
       {/* PAGE HEADER */}
       <div
         style={{
           display: "flex",
           justifyContent: "space-between",
-          alignItems: "flex-start",
+          alignItems: "center",
           flexWrap: "wrap",
-          gap: "16px",
+          gap: "12px",
           background: "#ffffff",
-          padding: "24px 28px",
-          borderRadius: "16px",
+          padding: "14px 20px",
+          borderRadius: "14px",
           border: "1px solid #e2e8f0",
           boxShadow: "0 1px 3px rgba(0,0,0,0.03)",
         }}
       >
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "4px" }}>
-            <h1 style={{ fontSize: "1.6rem", fontWeight: 700, color: "#0f172a", margin: 0 }}>
-              Donations & Contributions
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "2px" }}>
+            <h1 style={{ fontSize: "1.25rem", fontWeight: 700, color: "#0f172a", margin: 0 }}>
+              Donations &amp; Contributions
             </h1>
             <Badge tone="green">Verified Donors</Badge>
           </div>
-          <p style={{ color: "#64748b", fontSize: "0.9rem", margin: 0 }}>
+          <p style={{ color: "#64748b", fontSize: "0.82rem", margin: 0 }}>
             Realtime overview of philanthropic support, mid-day meals sponsored, and community impact.
           </p>
         </div>
@@ -315,8 +315,8 @@ export default function DonationsPage({ donations = [] }) {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
-          gap: "14px",
+          gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
+          gap: "10px",
         }}
       >
         {/* Card 1: Total Collections */}
@@ -609,19 +609,19 @@ export default function DonationsPage({ donations = [] }) {
         </div>
 
         {/* DATA TABLE */}
-        <div style={{ width: "100%", overflowX: "auto", borderRadius: "12px", border: "1px solid #e2e8f0" }}>
-          <table style={{ width: "100%", minWidth: "1200px", borderCollapse: "collapse", textAlign: "left", fontSize: "0.88rem" }}>
+        <div style={{ width: "100%", borderRadius: "12px", border: "1px solid #e2e8f0", overflow: "hidden" }}>
+          <table style={{ width: "100%", tableLayout: "fixed", borderCollapse: "collapse", textAlign: "left", fontSize: "0.82rem" }}>
             <thead>
               <tr style={{ background: "#f8fafc", borderBottom: "1px solid #e2e8f0" }}>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "270px" }}>Donor Details</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "120px" }}>Amount</th>
+                <th style={{ padding: "10px 10px", fontWeight: 700, color: "#475569", width: "24%", fontSize: "0.75rem", textTransform: "uppercase" }}>Donor Details</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "10%", fontSize: "0.75rem", textTransform: "uppercase" }}>Amount</th>
                 {(currentTab === "all" || currentTab === "meal") && (
-                  <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "110px" }}>Meals</th>
+                  <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "10%", fontSize: "0.75rem", textTransform: "uppercase" }}>Meals</th>
                 )}
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "210px" }}>Program / Purpose</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "130px" }}>Payment Mode</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "150px" }}>Date & Time</th>
-                <th style={{ padding: "14px 16px", fontWeight: 600, color: "#475569", whiteSpace: "nowrap", minWidth: "200px" }}>Donor Note</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "19%", fontSize: "0.75rem", textTransform: "uppercase" }}>Program / Purpose</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "10%", fontSize: "0.75rem", textTransform: "uppercase" }}>Mode</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "13%", fontSize: "0.75rem", textTransform: "uppercase" }}>Date &amp; Time</th>
+                <th style={{ padding: "10px 8px", fontWeight: 700, color: "#475569", width: "14%", fontSize: "0.75rem", textTransform: "uppercase" }}>Note</th>
               </tr>
             </thead>
             <tbody>
@@ -651,12 +651,12 @@ export default function DonationsPage({ donations = [] }) {
                       onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
                     >
                       {/* Donor Name + Email with Avatar */}
-                      <td style={{ padding: "14px 16px", verticalAlign: "middle", minWidth: "270px" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: "12px", minWidth: "250px" }}>
+                      <td style={{ padding: "10px 10px", verticalAlign: "middle", overflow: "hidden" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                           <div
                             style={{
-                              width: "38px",
-                              height: "38px",
+                              width: "30px",
+                              height: "30px",
                               borderRadius: "50%",
                               background: avatarColor.bg,
                               color: avatarColor.text,
@@ -665,22 +665,22 @@ export default function DonationsPage({ donations = [] }) {
                               alignItems: "center",
                               justifyContent: "center",
                               fontWeight: 700,
-                              fontSize: "0.82rem",
+                              fontSize: "0.72rem",
                               flexShrink: 0,
                             }}
                           >
                             {initials}
                           </div>
                           <div style={{ minWidth: 0, overflow: "hidden" }}>
-                            <div style={{ fontWeight: 600, color: "#0f172a", fontSize: "0.92rem", whiteSpace: "nowrap" }}>
+                            <div style={{ fontWeight: 600, color: "#0f172a", fontSize: "0.84rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                               {donorName}
                             </div>
-                            <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "2px", whiteSpace: "nowrap" }}>
+                            <div style={{ fontSize: "0.73rem", color: "#64748b", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                               {d.email || "No email provided"}
                             </div>
                             {d.phone && (
-                              <div style={{ fontSize: "0.74rem", color: "#94a3b8", marginTop: "1px", whiteSpace: "nowrap" }}>
-                                📞 +91 {d.phone}
+                              <div style={{ fontSize: "0.7rem", color: "#94a3b8", whiteSpace: "nowrap" }}>
+                                📞 {d.phone}
                               </div>
                             )}
                           </div>

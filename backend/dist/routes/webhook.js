@@ -22,7 +22,7 @@ webhookRouter.get("/messages", async (_req, res) => {
 webhookRouter.patch("/messages/:id", async (req, res) => {
     try {
         const { id } = req.params;
-        const { status, bookingStatus, appointmentDate, appointmentTime, assignedTherapist, assignedTherapistId, concern, childName, parentName, age, paymentStatus, paymentMode, transactionId, } = req.body;
+        const { status, bookingStatus, appointmentDate, appointmentTime, assignedTherapist, assignedTherapistId, concern, childName, parentName, age, paymentStatus, paymentMode, transactionId, sessionSchedule, } = req.body;
         const updateData = {};
         if (status !== undefined)
             updateData.status = status;
@@ -50,6 +50,8 @@ webhookRouter.patch("/messages/:id", async (req, res) => {
             updateData.paymentMode = paymentMode;
         if (transactionId !== undefined)
             updateData.transactionId = transactionId;
+        if (Array.isArray(sessionSchedule))
+            updateData.sessionSchedule = sessionSchedule;
         updateData.updatedAt = new Date();
         const updated = await WebhookMessage.findByIdAndUpdate(id, { $set: updateData }, { new: true });
         if (!updated) {

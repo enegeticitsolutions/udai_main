@@ -7,47 +7,10 @@
     "location": "Delhi, India",
     "type": "Full-time",
     "experience": "5+ years",
-    "description": "qwertyuiop",
-    "responsibilities": [
-      "asdfghjkl;"
-    ],
-    "requirements": [
-      "zxcvbnm,"
-    ],
-    "status": "open"
-  },
-  {
-    "id": "CAR-1782989842855",
-    "createdAt": "2026-07-02T10:57:22.855Z",
-    "title": "Speech therapy",
-    "department": "Education",
-    "location": "Delhi, India",
-    "type": "Full-time",
-    "experience": "5+ years",
-    "description": "jscbvhsvc",
-    "responsibilities": [
-      "ahsddy"
-    ],
-    "requirements": [
-      "sjdvhja"
-    ],
-    "status": "open"
-  },
-  {
-    "id": "CAR-1782936615063",
-    "createdAt": "2026-07-01T20:10:15.063Z",
-    "title": "OT",
-    "department": "OT",
-    "location": "Delhi, India",
-    "type": "Full-time",
-    "experience": "5+ years",
-    "description": "OToihjhjvkdfvjkdscjkdsvjdshcvijdew",
-    "responsibilities": [
-      "kjdshjdfljdsnfjdsfcjudhf"
-    ],
-    "requirements": [
-      "dvbjkvhdsjlvndsvjklndvkljdnslkv"
-    ],
-    "status": "open"
+    "description": "Speech therapy",
+    "responsibilities": [],
+    "requirements": [],
+    "status": "open",
+    "updatedAt": "2026-12-14T09:02:43.113Z"
   }
 ]

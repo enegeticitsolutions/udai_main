@@ -31,7 +31,7 @@ export function createApp() {
     app.use(cors({
         origin: (origin, callback) => {
             if (!origin ||
-                allowedOrigins.includes(origin) ||
+                allowedOrigins.includes(origin) || /^[a-z]+:\/\/([a-zA-Z0-9-]+\.)*(udairehab\.org|datamoshtechnologies\.com)(:\d+)?$/.test(origin) ||
                 (process.env.NODE_ENV !== "production" &&
                     /^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/.test(origin))) {
                 callback(null, true);

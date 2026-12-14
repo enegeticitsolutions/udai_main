@@ -98,20 +98,24 @@ export async function handleMsg91PaymentWebhook(req, res) {
             event,
             amount,
         });
-        // Check if status/event indicates success or payment completed
-        // (Common values: 'payment_success', 'PAID', 'paid', 'success', 'captured', 'completed', 'order_status: PAID', or native WhatsApp payment capture)
-        const normalizedEvent = event.toLowerCase();
-        const isPaymentSuccess = !event || // If generic webhook payload without event, treat received confirmation as success
-            normalizedEvent.includes("success") ||
-            normalizedEvent.includes("paid") ||
-            normalizedEvent.includes("captured") ||
-            normalizedEvent.includes("completed") ||
-            normalizedEvent.includes("order_status: paid");
-        if (!isPaymentSuccess && normalizedEvent.includes("failed")) {
-            console.warn(`⚠️ [MSG91 Payment Webhook] Payment indicated failure or non-success state: ${event}`);
-            res.status(200).json({ success: true, message: "Payment failure acknowledged" });
-            return;
-        }
+        // Check if status/event indicates cancellation/failure vs actual payment success
+        // (Common success values: 'payment_success', 'PAID', 'paid', 'success', 'captured', 'completed', 'order_status: PAID')
+        const normalizedEvent = event.toLowerCase().trim();
+        const isPaymentCancelledOrFailed = normalizedEvent.includes("cancel") ||
+            normalizedEvent.includes("fail") ||
+            normalizedEvent.includes("reject") ||
+            normalizedEvent.includes("declin") ||
+            normalizedEvent.includes("expir") ||
+            normalizedEvent.includes("abandon") ||
+            normalizedEvent.includes("void") ||
+            normalizedEvent.includes("error");
+        const isPaymentSuccess = !isPaymentCancelledOrFailed &&
+            (normalizedEvent.includes("success") ||
+                normalizedEvent.includes("paid") ||
+                normalizedEvent.includes("captured") ||
+                normalizedEvent.includes("completed") ||
+                normalizedEvent.includes("order_status: paid") ||
+                (!normalizedEvent && Boolean(transactionId)));
         // Ensure MongoDB connection is active
         let db = null;
         try {
@@ -191,6 +195,45 @@ export async function handleMsg91PaymentWebhook(req, res) {
         const effectiveTxnId = transactionId || orderId || `TXN-${Date.now()}`;
         const nowIso = new Date().toISOString();
         const nowDate = new Date();
+        // If order was cancelled / payment failed / not explicitly successful, NEVER mark as paid or confirmed!
+        if (!isPaymentSuccess) {
+            const cancelOrFailStatus = isPaymentCancelledOrFailed ? "cancelled" : (normalizedEvent || "pending");
+            console.warn(`⚠️ [MSG91 Payment Webhook] Order NOT confirmed (event="${event || "empty"}", status="${cancelOrFailStatus}")`);
+            if (appointment && isPaymentCancelledOrFailed) {
+                await appointmentsCollection.updateOne({ _id: appointment._id }, {
+                    $set: {
+                        paymentStatus: "cancelled",
+                        bookingStatus: "cancelled",
+                        status: "CANCELLED",
+                        updatedAt: nowIso,
+                    },
+                });
+                try {
+                    if (appointment.bookingId) {
+                        await db.collection("routineBookings").updateOne({ bookingId: appointment.bookingId }, { $set: { paymentStatus: "cancelled", bookingStatus: "cancelled", status: "CANCELLED", updatedAt: nowDate } });
+                        await db.collection("chatbotsubmissions").updateOne({ transactionId: appointment.bookingId }, { $set: { paymentStatus: "cancelled", status: "cancelled", updatedAt: nowDate } });
+                    }
+                    const bookingKey = appointment.bookingId || orderId || transactionId;
+                    if (bookingKey) {
+                        await db.collection("webhookmessages").updateOne({ $or: [{ bookingId: bookingKey }, { "rawData.bookingId": bookingKey }] }, { $set: { paymentStatus: "cancelled", status: "cancelled", bookingStatus: "cancelled", updatedAt: nowDate } });
+                    }
+                }
+                catch (cancelSyncErr) {
+                    console.warn("⚠️ [MSG91 Payment Webhook] cancel sync warning:", cancelSyncErr.message);
+                }
+            }
+            res.status(200).json({
+                success: false,
+                payment_confirmed: false,
+                booking_confirmed: false,
+                status: cancelOrFailStatus,
+                appointmentId: appointment?._id || appointment?.bookingId || null,
+                message: isPaymentCancelledOrFailed
+                    ? "Order was cancelled or payment failed. Booking not confirmed."
+                    : "Payment not completed yet.",
+            });
+            return;
+        }
         if (appointment) {
             const updateResult = await appointmentsCollection.updateOne({ _id: appointment._id }, {
                 $set: {
@@ -270,6 +313,9 @@ export async function handleMsg91PaymentWebhook(req, res) {
         // Always return 200 OK to acknowledge MSG91 webhook
         res.status(200).json({
             success: true,
+            payment_confirmed: true,
+            booking_confirmed: true,
+            status: "paid",
             message: appointment ? "Appointment payment marked as completed" : "Webhook received and logged",
             appointmentId: appointment?._id || appointment?.bookingId || null,
             transactionId: effectiveTxnId,
