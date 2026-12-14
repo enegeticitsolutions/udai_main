@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { connectMongoDb, getMongoDb, isMongoConnected } from "../lib/mongodb.js";
+import { verifyMsg91Request } from "../whatsapp/webhookGuard.js";
 /**
  * Normalizes phone numbers to digits only
  */
@@ -84,6 +85,12 @@ function extractPaymentData(payload) {
  * Handles MSG91 Native WhatsApp In-Chat Payment Webhooks
  */
 export async function handleMsg91PaymentWebhook(req, res) {
+    const authCheck = verifyMsg91Request(req);
+    if (!authCheck.ok) {
+        console.warn("🔒 [MSG91 Payment Webhook] Rejected unauthorized request:", authCheck.reason);
+        res.status(401).json({ success: false, message: authCheck.reason || "Unauthorized" });
+        return;
+    }
     const payload = req.body;
     console.log("=================================================");
     console.log("💳 [MSG91 Payment Webhook] Received incoming payload:");

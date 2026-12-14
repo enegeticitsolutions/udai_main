@@ -5,8 +5,10 @@ import { connectMongoDb, getMongoDb, isMongoConnected } from "../lib/mongodb.js"
 import { ChildScheduleModel } from "../models/ChildSchedule.js";
 import { RoutineBookingModel } from "../models/RoutineBooking.js";
 import { generateSessionSchedule } from "../services/msg91AppointmentService.js";
+import { msg91WebhookMiddleware } from "../whatsapp/webhookGuard.js";
 
 export const msg91RoutineBookingRouter = Router();
+msg91RoutineBookingRouter.use(msg91WebhookMiddleware);
 
 /**
  * Normalizes phone number to 10 clean digits.

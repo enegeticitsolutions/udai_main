@@ -1,15 +1,15 @@
 import { Router } from "express";
 import { saveMsg91Appointment } from "../services/msg91AppointmentService.js";
 import { WebhookMessage } from "../models/WebhookMessage.js";
+import { verifyMsg91Request } from "../whatsapp/webhookGuard.js";
 const msg91WebhookRouter = Router();
 msg91WebhookRouter.post("/", async (req, res) => {
     console.info("[MSG91 appointment webhook] Incoming payload:", JSON.stringify(req.body));
     try {
-        const configuredSecret = process.env.MSG91_WEBHOOK_SECRET?.trim();
-        const receivedSecret = String(req.header("x-msg91-webhook-secret") ?? req.header("x-webhook-secret") ?? "");
-        if (configuredSecret && receivedSecret !== configuredSecret) {
-            console.warn("[MSG91 appointment webhook] Rejected request with invalid webhook secret");
-            res.status(401).json({ success: false, message: "Invalid webhook secret" });
+        const authCheck = verifyMsg91Request(req);
+        if (!authCheck.ok) {
+            console.warn("[MSG91 appointment webhook] Rejected unauthorized request:", authCheck.reason);
+            res.status(401).json({ success: false, message: authCheck.reason || "Invalid webhook signature/secret" });
             return;
         }
         const { appointment, duplicate, isPreliminary } = await saveMsg91Appointment(req.body);

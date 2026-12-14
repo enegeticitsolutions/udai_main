@@ -1,0 +1,15 @@
+{
+  "name": "udai_appointment_reminder",
+  "language": {
+    "code": "en",
+    "policy": "deterministic"
+  },
+  "namespace": "a306c33c_9f08_449a_bac1_6fee42062afc",
+  "requiredParams": [
+    "body_1",
+    "body_2",
+    "body_3",
+    "body_4"
+  ],
+  "description": "Appointment reminder template sent to parent/patient before scheduled session"
+}

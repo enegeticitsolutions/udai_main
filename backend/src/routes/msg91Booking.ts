@@ -9,8 +9,10 @@ import { calculateAppointmentFee, normalizeAppointmentDate, saveMsg91Appointment
 import { getAvailableDates, getAvailableSlots, getDepartments, normalizeDepartment } from "../services/bookingService.js";
 import { WebhookMessage } from "../models/WebhookMessage.js";
 import { connectMongoDb, getMongoDb, isMongoConnected } from "../lib/mongodb.js";
+import { msg91WebhookMiddleware } from "../whatsapp/webhookGuard.js";
 
 const msg91BookingRouter = Router();
+msg91BookingRouter.use(msg91WebhookMiddleware);
 
 /**
  * Expose available departments for MSG91 flow (GET or POST)
