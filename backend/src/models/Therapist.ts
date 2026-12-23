@@ -22,6 +22,14 @@ export interface ITherapist {
   experience?: string;
   active: boolean;
   /**
+   * Dynamic shift settings saved from Admin Panel (`TherapistShiftModal`)
+   */
+  workingDays?: string[];
+  saturdayRule?: string;
+  startTime?: string;
+  endTime?: string;
+  shiftWindow?: string;
+  /**
    * Weekly working schedule. Empty array = therapist works no days (fully inactive).
    * Default: Mon–Fri 09:00–17:00, lunch 13:00–14:00.
    */

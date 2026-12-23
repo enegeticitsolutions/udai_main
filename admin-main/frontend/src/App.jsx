@@ -51,6 +51,8 @@ import AppointmentsPage from "./components/AppointmentsPage";
 import WhatsAppBookingsPage from "./components/WhatsAppBookingsPage";
 import WhatsAppMessagesPage from "./components/WhatsAppMessagesPage";
 import AvailabilityManagerPage, { getTherapistShiftWindow } from "./components/AvailabilityManagerPage";
+import ClinicTimingsPanel from "./components/ClinicTimingsPanel";
+import HolidayLeaveManagerPanel from "./components/HolidayLeaveManagerPanel";
 import RecurringSlotsPage from "./components/RecurringSlotsPage";
 import SchoolHoldPage from "./components/SchoolHoldPage";
 import TherapistShiftModal from "./components/TherapistShiftModal";
@@ -88,6 +90,8 @@ const roleSections = {
     "Volunteers",
     "Therapist Management",
     "Availability Manager",
+    "Clinic Hours",
+    "Holidays & Leave",
     "Recurring Slots",
     "Hold for School",
     "Products",
@@ -110,6 +114,8 @@ const roleSections = {
     "Volunteers",
     "Therapist Management",
     "Availability Manager",
+    "Clinic Hours",
+    "Holidays & Leave",
     "Recurring Slots",
     "Hold for School",
     "Products",
@@ -128,6 +134,8 @@ const roleSections = {
     "Corporate Inquiries",
     "Therapist Management",
     "Availability Manager",
+    "Clinic Hours",
+    "Holidays & Leave",
     "Recurring Slots",
     "Hold for School",
   ],
@@ -2070,6 +2078,10 @@ export default function App() {
             onUpdateTherapist={handleTherapistUpdate}
           />
         );
+      case "Clinic Hours":
+        return <ClinicTimingsPanel />;
+      case "Holidays & Leave":
+        return <HolidayLeaveManagerPanel therapists={therapists} />;
       case "Recurring Slots":
         return (
           <RecurringSlotsPage

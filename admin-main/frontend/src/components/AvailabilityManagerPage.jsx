@@ -2,7 +2,13 @@ import React, { useState, useEffect, useMemo, useCallback } from "react";
 import Badge from "./Badge";
 import StatCard from "./StatCard";
 import Button from "./Button";
-import { getAvailability, toggleAvailability, getSchedules, getAdminBootstrap, patchTherapist } from "../services/adminApi";
+import {
+  getAvailability,
+  toggleAvailability,
+  getSchedules,
+  getAdminBootstrap,
+  patchTherapist,
+} from "../services/adminApi";
 import TherapistShiftModal from "./TherapistShiftModal";
 
 /**
@@ -744,8 +750,8 @@ export default function AvailabilityManagerPage({ therapists: propTherapists = [
                 padding: "6px 14px",
                 borderRadius: 6,
                 border: "none",
-                background: activeView === "calendar" ? "var(--accent, #0284c7)" : "transparent",
-                color: activeView === "calendar" ? "#fff" : "var(--text, #334155)",
+                background: activeView === "calendar" ? "#0284c7" : "transparent",
+                color: activeView === "calendar" ? "#ffffff" : "#334155",
                 fontWeight: 700,
                 fontSize: 12,
                 cursor: "pointer",
@@ -760,8 +766,8 @@ export default function AvailabilityManagerPage({ therapists: propTherapists = [
                 padding: "6px 14px",
                 borderRadius: 6,
                 border: "none",
-                background: activeView === "matrix" ? "var(--accent, #0284c7)" : "transparent",
-                color: activeView === "matrix" ? "#fff" : "var(--text, #334155)",
+                background: activeView === "matrix" ? "#0284c7" : "transparent",
+                color: activeView === "matrix" ? "#ffffff" : "#334155",
                 fontWeight: 700,
                 fontSize: 12,
                 cursor: "pointer",

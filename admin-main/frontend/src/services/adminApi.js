@@ -389,6 +389,144 @@ export async function toggleAvailability(payload) {
   throw new Error("Failed to toggle availability across endpoints");
 }
 
+export async function getClinicTimings(therapistName = "CLINIC_DEFAULT") {
+  const qs = new URLSearchParams({ therapistName: therapistName || "CLINIC_DEFAULT" });
+  const urls = [
+    `${PUBLIC_UPLOAD_BASE}/api/availability/clinic-timings?${qs}`,
+    `${API_BASE}/availability/clinic-timings?${qs}`,
+    `/api/availability/clinic-timings?${qs}`,
+    `/api/admin/availability/clinic-timings?${qs}`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.data)) return data.data;
+      }
+    } catch {}
+  }
+  return [];
+}
+
+export async function saveClinicTimings(timings, therapistName = "CLINIC_DEFAULT") {
+  const urls = [
+    `${PUBLIC_UPLOAD_BASE}/api/availability/clinic-timings`,
+    `${API_BASE}/availability/clinic-timings`,
+    `/api/availability/clinic-timings`,
+    `/api/admin/availability/clinic-timings`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ therapistName: therapistName || "CLINIC_DEFAULT", timings }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        return data;
+      }
+    } catch {}
+  }
+  throw new Error("Failed to save clinic timings across endpoints");
+}
+
+export async function getClinicHolidays() {
+  const urls = [
+    `${PUBLIC_UPLOAD_BASE}/api/availability/holidays`,
+    `${API_BASE}/availability/holidays`,
+    `/api/availability/holidays`,
+    `/api/admin/availability/holidays`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && Array.isArray(data.data)) return data.data;
+      }
+    } catch {}
+  }
+  return [];
+}
+
+export async function saveClinicHoliday(payload) {
+  const urls = [
+    `${PUBLIC_UPLOAD_BASE}/api/availability/holidays`,
+    `${API_BASE}/availability/holidays`,
+    `/api/availability/holidays`,
+    `/api/admin/availability/holidays`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) return await res.json();
+    } catch {}
+  }
+  throw new Error("Failed to save clinic holiday");
+}
+
+export async function deleteClinicHoliday(date) {
+  const urls = [
+    `${PUBLIC_UPLOAD_BASE}/api/availability/holidays/${encodeURIComponent(date)}`,
+    `${API_BASE}/availability/holidays/${encodeURIComponent(date)}`,
+    `/api/availability/holidays/${encodeURIComponent(date)}`,
+    `/api/admin/availability/holidays/${encodeURIComponent(date)}`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { method: "DELETE" });
+      if (res.ok) return await res.json();
+    } catch {}
+  }
+  throw new Error("Failed to delete clinic holiday");
+}
+
+export async function getAffectedBookings(date, therapistNames = [], fromTime = "", toTime = "") {
+  const qs = new URLSearchParams({ date });
+  if (therapistNames.length > 0) qs.set("therapists", therapistNames.join(","));
+  if (fromTime && toTime) {
+    qs.set("fromTime", fromTime);
+    qs.set("toTime", toTime);
+  }
+  const urls = [
+    `${PUBLIC_UPLOAD_BASE}/api/availability/affected-bookings?${qs}`,
+    `${API_BASE}/availability/affected-bookings?${qs}`,
+    `/api/availability/affected-bookings?${qs}`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return await res.json();
+    } catch {}
+  }
+  return { success: false, count: 0, data: [] };
+}
+
+export async function bulkCancelAndNotify(payload) {
+  const urls = [
+    `${PUBLIC_UPLOAD_BASE}/api/availability/bulk-cancel-notify`,
+    `${API_BASE}/availability/bulk-cancel-notify`,
+    `/api/availability/bulk-cancel-notify`,
+  ];
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) return await res.json();
+    } catch {}
+  }
+  throw new Error("Failed to run bulk cancel & notify");
+}
+
 export function fetchAdminUsers() {
   return request("/users");
 }

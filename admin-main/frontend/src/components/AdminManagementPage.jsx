@@ -16,6 +16,8 @@ const ALL_SYSTEM_PAGES = [
   { id: "Volunteers", label: "Volunteers", desc: "Community volunteer requests", icon: "🤝" },
   { id: "Therapist Management", label: "Therapist Management", desc: "Doctor profiles & departments", icon: "🩺" },
   { id: "Availability Manager", label: "Availability Manager", desc: "OPD clinic calendar & slots", icon: "📅" },
+  { id: "Clinic Hours", label: "Clinic Hours", desc: "Day-wise clinic opening hours & lunch", icon: "🕒" },
+  { id: "Holidays & Leave", label: "Holidays & Leave", desc: "Holidays, half-day & bulk parent notify", icon: "🎉" },
   { id: "Products", label: "Products", desc: "Store items & pricing", icon: "📦" },
   { id: "Career Management", label: "Career Management", desc: "Job postings & applications", icon: "💼" },
   { id: "Subscribe", label: "Subscribe", desc: "Newsletter subscribers", icon: "📰" },

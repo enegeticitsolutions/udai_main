@@ -961,6 +961,143 @@ adminRouter.post("/availability/toggle", async (req, res, next) => {
   }
 });
 
+// ── Day-Wise Clinic Timings (Mon–Sun) ─────────────────────────
+const DEFAULT_CLINIC_TIMINGS = [
+  { dayOfWeek: "Monday", dayIndex: 1, isOpen: true, startTime: "10:00", endTime: "17:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
+  { dayOfWeek: "Tuesday", dayIndex: 2, isOpen: true, startTime: "10:00", endTime: "17:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
+  { dayOfWeek: "Wednesday", dayIndex: 3, isOpen: true, startTime: "10:00", endTime: "17:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
+  { dayOfWeek: "Thursday", dayIndex: 4, isOpen: true, startTime: "10:00", endTime: "17:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
+  { dayOfWeek: "Friday", dayIndex: 5, isOpen: true, startTime: "10:00", endTime: "17:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
+  { dayOfWeek: "Saturday", dayIndex: 6, isOpen: true, startTime: "10:00", endTime: "15:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
+  { dayOfWeek: "Sunday", dayIndex: 0, isOpen: false, startTime: "10:00", endTime: "17:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
+];
+const TIMING_DAY_ORDER = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+function normalizeTimingKey(rawName) {
+  const s = String(rawName || "").trim();
+  if (!s || s === "CLINIC_DEFAULT") return "CLINIC_DEFAULT";
+  const cleaned = s.toLowerCase().replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "").trim();
+  if (cleaned.includes("nikki")) return "nikki";
+  if (cleaned.includes("harsimran")) return "harsimran";
+  return cleaned;
+}
+
+adminRouter.get("/availability/clinic-timings", async (req, res, next) => {
+  try {
+    const targetKey = normalizeTimingKey(req.query?.therapistName || "CLINIC_DEFAULT");
+    await connectMongoDb();
+    if (!isMongoConnected()) {
+      return res.json({ success: true, data: DEFAULT_CLINIC_TIMINGS });
+    }
+    const db = getMongoDb();
+    const col = db.collection("clinictimings");
+    const query =
+      targetKey === "CLINIC_DEFAULT"
+        ? { $or: [{ therapistName: "CLINIC_DEFAULT" }, { therapistName: { $exists: false } }] }
+        : { therapistName: targetKey };
+    let docs = await col.find(query).toArray();
+    if (!docs || docs.length === 0) {
+      if (targetKey === "CLINIC_DEFAULT") {
+        const now = new Date();
+        await col.insertMany(DEFAULT_CLINIC_TIMINGS.map((d) => ({ ...d, therapistName: "CLINIC_DEFAULT", createdAt: now, updatedAt: now })));
+      }
+      docs = DEFAULT_CLINIC_TIMINGS.map((d) => ({ ...d, therapistName: targetKey }));
+    }
+    const sorted = [...docs].sort((a, b) => TIMING_DAY_ORDER.indexOf(a.dayOfWeek) - TIMING_DAY_ORDER.indexOf(b.dayOfWeek));
+    res.json({ success: true, data: sorted });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.put("/availability/clinic-timings", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) {
+      return res.status(500).json({ success: false, message: "Database not connected" });
+    }
+    const db = getMongoDb();
+    const col = db.collection("clinictimings");
+    await col.dropIndex("dayOfWeek_1").catch(() => {});
+    const targetKey = normalizeTimingKey(req.body?.therapistName || "CLINIC_DEFAULT");
+    const entries = Array.isArray(req.body?.timings) ? req.body.timings : Array.isArray(req.body) ? req.body : [];
+    const now = new Date();
+    for (const item of entries) {
+      const def = DEFAULT_CLINIC_TIMINGS.find((d) => d.dayOfWeek === item.dayOfWeek);
+      if (!def) continue;
+      await col.updateOne(
+        { therapistName: targetKey, dayOfWeek: def.dayOfWeek },
+        {
+          $set: {
+            therapistName: targetKey,
+            dayOfWeek: def.dayOfWeek,
+            dayIndex: def.dayIndex,
+            isOpen: Boolean(item.isOpen),
+            startTime: String(item.startTime || def.startTime).trim(),
+            endTime: String(item.endTime || def.endTime).trim(),
+            slotDurationMinutes: Math.max(15, Number(item.slotDurationMinutes) || def.slotDurationMinutes),
+            lunchStart: item.lunchStart ? String(item.lunchStart).trim() : null,
+            lunchEnd: item.lunchEnd ? String(item.lunchEnd).trim() : null,
+            updatedAt: now,
+          },
+          $setOnInsert: { createdAt: now },
+        },
+        { upsert: true }
+      );
+    }
+    const docs = await col.find({ therapistName: targetKey }).toArray();
+    const sorted = [...docs].sort((a, b) => TIMING_DAY_ORDER.indexOf(a.dayOfWeek) - TIMING_DAY_ORDER.indexOf(b.dayOfWeek));
+    res.json({ success: true, data: sorted });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.get("/availability/holidays", async (_req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.json({ success: true, data: [] });
+    const db = getMongoDb();
+    const docs = await db.collection("clinicholidays").find({}).sort({ date: 1 }).toArray();
+    res.json({ success: true, data: docs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.post("/availability/holidays", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
+    const { date, title, reason } = req.body || {};
+    if (!date || !title) return res.status(400).json({ success: false, message: "date and title are required" });
+    const db = getMongoDb();
+    const now = new Date();
+    await db.collection("clinicholidays").updateOne(
+      { date: String(date).trim() },
+      { $set: { date: String(date).trim(), title: String(title).trim(), reason: String(reason || title).trim(), updatedAt: now }, $setOnInsert: { createdAt: now } },
+      { upsert: true }
+    );
+    const docs = await db.collection("clinicholidays").find({}).sort({ date: 1 }).toArray();
+    res.json({ success: true, data: docs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.delete("/availability/holidays/:date", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
+    const db = getMongoDb();
+    await db.collection("clinicholidays").deleteOne({ date: String(req.params.date).trim() });
+    const docs = await db.collection("clinicholidays").find({}).sort({ date: 1 }).toArray();
+    res.json({ success: true, data: docs });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // ── Notifications Center ──────────────────────────────────
 adminRouter.get("/notifications", async (_req, res, next) => {
   try {

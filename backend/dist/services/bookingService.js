@@ -17,6 +17,8 @@
 import { TherapistModel } from "../models/Therapist.js";
 import { TherapistUnavailability } from "../models/TherapistUnavailability.js";
 import { AvailabilityModel } from "../models/Availability.js";
+import { getClinicTimingForDate, getCustomTherapistTimingForDate } from "../models/ClinicTiming.js";
+import { getClinicHolidayForDate } from "../models/ClinicHoliday.js";
 import { connectMongoDb, getMongoDb, isMongoConnected } from "../lib/mongodb.js";
 import mongoose from "mongoose";
 // ── Dynamic Availability Helper ──────────────────────────────────────────────
@@ -253,12 +255,41 @@ export function formatLabel(time) {
  *   * 1st, 3rd, 5th Saturday: OFF
  * - Mr. Durgesh: Mon-Fri 11:30-17:30 (Lunch: 13:00-13:30). Saturday: OFF.
  */
-export function getTherapistShiftForDate(therapistName, date, isSpecialWorkingOverride = false) {
+export function getTherapistShiftForDate(therapistName, date, isSpecialWorkingOverride = false, therapistDoc) {
     const [yr, mo, dy] = date.split("-").map(Number);
     const dateObj = new Date(yr, mo - 1, dy);
     const dayOfWeek = dateObj.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
     const dayOfMonth = dateObj.getDate();
     const name = String(therapistName || "").toLowerCase().replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "").trim();
+    // Dynamic DB shift settings (saved via Admin Panel -> Shift Settings)
+    if (therapistDoc && (Array.isArray(therapistDoc.workingDays) || (therapistDoc.startTime && therapistDoc.endTime))) {
+        const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        const dayName = DAYS[dayOfWeek];
+        const dbStart = therapistDoc.startTime || "10:00";
+        const dbEnd = therapistDoc.endTime || "17:00";
+        if (isSpecialWorkingOverride) {
+            return { day: dayOfWeek, startTime: dbStart, endTime: dbEnd, lunchStart: "13:00", lunchEnd: "13:30" };
+        }
+        if (dayOfWeek === 0)
+            return null; // Sunday closed unless special override
+        if (Array.isArray(therapistDoc.workingDays)) {
+            if (!therapistDoc.workingDays.includes(dayName))
+                return null;
+            if (dayOfWeek === 6) {
+                const satRule = therapistDoc.saturdayRule || "ALL";
+                if (satRule === "NONE")
+                    return null;
+                if (satRule === "2ND_4TH") {
+                    const satIndex = Math.ceil(dayOfMonth / 7);
+                    if (satIndex !== 2 && satIndex !== 4)
+                        return null;
+                }
+            }
+        }
+        if (therapistDoc.startTime && therapistDoc.endTime) {
+            return { day: dayOfWeek, startTime: dbStart, endTime: dbEnd, lunchStart: "13:00", lunchEnd: "13:30" };
+        }
+    }
     // If this is an admin-opened special shift on a weekoff/Sunday, provide their active clinical shift
     if (isSpecialWorkingOverride) {
         if (name.includes("tanu")) {
@@ -274,7 +305,7 @@ export function getTherapistShiftForDate(therapistName, date, isSpecialWorkingOv
             return { day: dayOfWeek, startTime: "10:00", endTime: "18:00", lunchStart: "13:00", lunchEnd: "13:30" };
         }
         if (name.includes("sonia") || name.includes("shobha") || name.includes("sobha") || name.includes("ranjana")) {
-            return { day: dayOfWeek, startTime: "09:30", endTime: "16:30", lunchStart: "13:00", lunchEnd: "13:30" };
+            return { day: dayOfWeek, startTime: "10:00", endTime: "16:30", lunchStart: "13:00", lunchEnd: "13:30" };
         }
         if (name.includes("sakshi")) {
             return { day: dayOfWeek, startTime: "10:00", endTime: "13:00", lunchStart: "00:00", lunchEnd: "00:00" };
@@ -362,12 +393,12 @@ export function getTherapistShiftForDate(therapistName, date, isSpecialWorkingOv
         return null;
     }
     // 5. Ms. Sonia, Ms. Shobha, Ms. Ranjana:
-    // Mon-Fri 09:30-16:30 (Lunch: 13:00-13:30). Saturday: 10:00-15:00 (Lunch: 13:00-13:30).
+    // Mon-Fri 10:00-16:30 (Lunch: 13:00-13:30). Saturday: 10:00-15:00 (Lunch: 13:00-13:30).
     if (name.includes("sonia") || name.includes("shobha") || name.includes("sobha") || name.includes("ranjana")) {
         if (dayOfWeek >= 1 && dayOfWeek <= 5) {
             return {
                 day: dayOfWeek,
-                startTime: "09:30",
+                startTime: "10:00",
                 endTime: "16:30",
                 lunchStart: "13:00",
                 lunchEnd: "13:30",
@@ -521,7 +552,7 @@ export function getTherapistClinicalSchedule(therapistName) {
     if (name.includes("sonia") || name.includes("shobha") || name.includes("sobha") || name.includes("ranjana")) {
         const entries = [1, 2, 3, 4, 5].map((day) => ({
             day,
-            startTime: "09:30",
+            startTime: "10:00",
             endTime: "16:30",
             lunchStart: "13:00",
             lunchEnd: "13:30",
@@ -589,23 +620,24 @@ export function getTherapistClinicalSchedule(therapistName) {
 /**
  * Generates 45-minute slots between startTime and endTime for a single contiguous block of time.
  */
-function generateSlotsForBlock(startTime, endTime) {
+function generateSlotsForBlock(startTime, endTime, slotDurationMinutes = SLOT_DURATION_MINUTES) {
     const startMins = toMinutes(startTime);
     const endMins = toMinutes(endTime);
+    const step = Math.max(15, Number(slotDurationMinutes) || SLOT_DURATION_MINUTES);
     const slots = [];
     let current = startMins;
-    while (current + SLOT_DURATION_MINUTES <= endMins) {
+    while (current + step <= endMins) {
         slots.push(fromMinutes(current));
-        current += SLOT_DURATION_MINUTES;
+        current += step;
     }
     return slots;
 }
 /**
- * Generate 45-minute slots between startTime and endTime,
+ * Generate slots between startTime and endTime,
  * generating slots independently for the morning block (before lunch)
  * and the afternoon block (after lunch).
  */
-export function generateSlots(startTime, endTime, lunchStart, lunchEnd) {
+export function generateSlots(startTime, endTime, lunchStart, lunchEnd, slotDurationMinutes = SLOT_DURATION_MINUTES) {
     const hasLunch = lunchStart &&
         lunchEnd &&
         lunchStart !== "00:00" &&
@@ -613,11 +645,11 @@ export function generateSlots(startTime, endTime, lunchStart, lunchEnd) {
         lunchStart !== lunchEnd;
     let slots = [];
     if (!hasLunch) {
-        slots = generateSlotsForBlock(startTime, endTime);
+        slots = generateSlotsForBlock(startTime, endTime, slotDurationMinutes);
     }
     else {
-        const morningSlots = generateSlotsForBlock(startTime, lunchStart);
-        const afternoonSlots = generateSlotsForBlock(lunchEnd, endTime);
+        const morningSlots = generateSlotsForBlock(startTime, lunchStart, slotDurationMinutes);
+        const afternoonSlots = generateSlotsForBlock(lunchEnd, endTime, slotDurationMinutes);
         slots = [...morningSlots, ...afternoonSlots];
     }
     return slots;
@@ -636,32 +668,48 @@ export function timeInRange(time, blockStart, blockEnd) {
  * Checks whether a given slot start time falls within the therapist's working shift hours,
  * taking calendar date and strict lunch break exclusion (13:00-13:30) into account.
  */
-export function isTimeInTherapistShift(time, therapist, dateOrDay, isSpecialOverride = false) {
+export function isTimeInTherapistShift(time, therapist, dateOrDay, isSpecialOverride = false, slotDurationMinutes = SLOT_DURATION_MINUTES, clinicTiming) {
     let schedule = null;
     if (typeof dateOrDay === "string") {
-        schedule = getTherapistShiftForDate(therapist.name, dateOrDay, isSpecialOverride);
+        schedule = getTherapistShiftForDate(therapist.name, dateOrDay, isSpecialOverride, therapist);
     }
     else {
         schedule = therapist.weeklySchedule?.find((s) => s.day === dateOrDay) || null;
     }
     if (!schedule)
         return false;
+    const step = Math.max(15, Number(slotDurationMinutes) || SLOT_DURATION_MINUTES);
     const t = toMinutes(time);
-    const start = toMinutes(schedule.startTime);
-    const end = toMinutes(schedule.endTime);
-    const slotEnd = t + SLOT_DURATION_MINUTES;
-    // Must fit within the therapist's shift boundaries
+    const start = clinicTiming
+        ? Math.max(toMinutes(schedule.startTime), toMinutes(clinicTiming.startTime))
+        : toMinutes(schedule.startTime);
+    const end = clinicTiming
+        ? Math.min(toMinutes(schedule.endTime), toMinutes(clinicTiming.endTime))
+        : toMinutes(schedule.endTime);
+    const slotEnd = t + step;
+    // Must fit within the effective shift & clinic boundaries
     if (t < start || slotEnd > end)
         return false;
-    // Exclude if it overlaps with lunch (13:00 - 13:30)
-    const hasLunch = schedule.lunchStart &&
-        schedule.lunchEnd &&
-        schedule.lunchStart !== "00:00" &&
-        schedule.lunchEnd !== "00:00" &&
-        schedule.lunchStart !== schedule.lunchEnd;
+    // Exclude if it overlaps with lunch (if clinicTiming explicitly sets null/"", respect No Lunch)
+    const clinicHasNoLunch = clinicTiming && (!clinicTiming.lunchStart || !clinicTiming.lunchEnd || clinicTiming.lunchStart === "00:00");
+    const effectiveLunchStart = clinicHasNoLunch
+        ? "00:00"
+        : clinicTiming?.lunchStart && clinicTiming?.lunchEnd
+            ? clinicTiming.lunchStart
+            : schedule.lunchStart;
+    const effectiveLunchEnd = clinicHasNoLunch
+        ? "00:00"
+        : clinicTiming?.lunchStart && clinicTiming?.lunchEnd
+            ? clinicTiming.lunchEnd
+            : schedule.lunchEnd;
+    const hasLunch = effectiveLunchStart &&
+        effectiveLunchEnd &&
+        effectiveLunchStart !== "00:00" &&
+        effectiveLunchEnd !== "00:00" &&
+        effectiveLunchStart !== effectiveLunchEnd;
     if (hasLunch) {
-        const lunchStartMins = toMinutes(schedule.lunchStart);
-        const lunchEndMins = toMinutes(schedule.lunchEnd);
+        const lunchStartMins = toMinutes(effectiveLunchStart);
+        const lunchEndMins = toMinutes(effectiveLunchEnd);
         const overlapsLunch = t < lunchEndMins && slotEnd > lunchStartMins;
         if (overlapsLunch)
             return false;
@@ -947,33 +995,50 @@ export function isTherapistBookedForSlot(therapist, time, appointments) {
  */
 export async function getAvailableSlots(department, date) {
     const normalizedDept = normalizeDepartment(department);
-    // 1. Fetch both special working overrides (isAvailable: true) and marked unavailabilities (isAvailable: false)
-    const [specialNames, unavailNames] = await Promise.all([
+    // 1. Fetch clinic holiday, day-wise clinic timing, special working overrides, and marked unavailabilities
+    const [holiday, clinicTiming, specialNames, unavailNames] = await Promise.all([
+        getClinicHolidayForDate(date),
+        getClinicTimingForDate(date),
         getSpecialAvailableTherapists(date),
         getUnavailableTherapists(date),
     ]);
-    // Sunday check: only closed if no special shifts have been opened by admin
-    const [yr, mo, dy] = date.split("-").map(Number);
-    const dateObj = new Date(yr, mo - 1, dy);
-    if (dateObj.getDay() === 0 && specialNames.length === 0) {
-        console.log(`[Slots Log] Raw Dept: "${department}", Normalized: "${normalizedDept}", Date: "${date}", Matched Therapists: [], Generated Slots: 0 (Sunday: Clinic Closed)`);
+    // Scheduled clinic holiday / festival / function closure
+    if (holiday && specialNames.length === 0) {
+        console.log(`[Slots Log] Raw Dept: "${department}", Normalized: "${normalizedDept}", Date: "${date}", Generated Slots: 0 (Holiday: ${holiday.title})`);
         return [];
     }
-    // 2. Load active therapists for this department
+    // Day-wise open/closed check (unless admin opened a special shift on that date)
+    if (!clinicTiming.isOpen && specialNames.length === 0) {
+        console.log(`[Slots Log] Raw Dept: "${department}", Normalized: "${normalizedDept}", Date: "${date}", Matched Therapists: [], Generated Slots: 0 (${clinicTiming.dayOfWeek}: Clinic Closed)`);
+        return [];
+    }
+    // 2. Load active therapists for this department + any per-therapist custom day-wise timings
     const therapists = await loadTherapists(normalizedDept);
     if (therapists.length === 0) {
         console.log(`[Slots Log] Raw Dept: "${department}", Normalized: "${normalizedDept}", Date: "${date}", Matched Therapists: [], Generated Slots: 0`);
         return [];
     }
+    const customTimingMap = new Map();
+    await Promise.all(therapists.map(async (t) => {
+        const custom = await getCustomTherapistTimingForDate(t.name, date);
+        if (custom)
+            customTimingMap.set(t.name, custom);
+    }));
     // A therapist is active and working if:
     // - Admin explicitly opened this date (isSpecialAvailable === true)
     // OR
-    // - Regularly scheduled to work on this date AND not marked unavailable
+    // - Custom day-wise timing isOpen (or regular shift) AND not marked unavailable
     const activeWorkingTherapists = therapists.filter((t) => {
         const isSpecial = isTherapistSpecialAvailable(t.name, specialNames);
         if (isSpecial)
             return true;
-        const normalShift = getTherapistShiftForDate(t.name, date);
+        const custom = customTimingMap.get(t.name);
+        if (custom) {
+            if (!custom.isOpen)
+                return false;
+            return !isTherapistUnavailable(t.name, unavailNames);
+        }
+        const normalShift = getTherapistShiftForDate(t.name, date, false, t);
         if (!normalShift)
             return false;
         return !isTherapistUnavailable(t.name, unavailNames);
@@ -988,14 +1053,27 @@ export async function getAvailableSlots(department, date) {
     const leaves = await getTherapistLeaves(therapistIds, date);
     // 4. Load confirmed bookings globally from appointments collection (NO department filter!)
     const activeBookings = await getActiveAppointmentsForDate(date);
-    // 5. Generate candidate 45-minute slot times from working therapists on this date
+    // 5. Generate candidate slot times from working therapists (per-therapist custom timing or clinic default)
     const slotTimesSet = new Set();
+    const defaultStep = Math.max(15, Number(clinicTiming.slotDurationMinutes) || SLOT_DURATION_MINUTES);
     for (const therapist of activeWorkingTherapists) {
         const isSpecial = isTherapistSpecialAvailable(therapist.name, specialNames);
-        const sched = getTherapistShiftForDate(therapist.name, date, isSpecial);
-        if (!sched)
+        const custom = customTimingMap.get(therapist.name);
+        const sched = getTherapistShiftForDate(therapist.name, date, isSpecial, therapist);
+        const effectiveTiming = custom || clinicTiming;
+        const step = Math.max(15, Number(effectiveTiming.slotDurationMinutes) || defaultStep);
+        let effStart = effectiveTiming.startTime;
+        let effEnd = effectiveTiming.endTime;
+        if (!custom && sched) {
+            effStart = fromMinutes(Math.max(toMinutes(sched.startTime), toMinutes(clinicTiming.startTime)));
+            effEnd = fromMinutes(Math.min(toMinutes(sched.endTime), toMinutes(clinicTiming.endTime)));
+        }
+        if (toMinutes(effStart) >= toMinutes(effEnd))
             continue;
-        const tSlots = generateSlots(sched.startTime, sched.endTime, sched.lunchStart, sched.lunchEnd);
+        const noLunch = !effectiveTiming.lunchStart || !effectiveTiming.lunchEnd || effectiveTiming.lunchStart === "00:00";
+        const effLunchStart = noLunch ? "00:00" : String(effectiveTiming.lunchStart);
+        const effLunchEnd = noLunch ? "00:00" : String(effectiveTiming.lunchEnd);
+        const tSlots = generateSlots(effStart, effEnd, effLunchStart, effLunchEnd, step);
         for (const time of tSlots) {
             slotTimesSet.add(time);
         }
@@ -1010,9 +1088,25 @@ export async function getAvailableSlots(department, date) {
         const freeTherapistsAtSlot = [];
         for (const therapist of activeWorkingTherapists) {
             const isSpecial = isTherapistSpecialAvailable(therapist.name, specialNames);
-            // Must fit in shift & not overlap lunch
-            if (!isTimeInTherapistShift(time, therapist, date, isSpecial))
-                continue;
+            const custom = customTimingMap.get(therapist.name);
+            const effectiveTiming = custom || clinicTiming;
+            const step = Math.max(15, Number(effectiveTiming.slotDurationMinutes) || defaultStep);
+            // Check shift & timing bounds & lunch
+            if (custom) {
+                const t = toMinutes(time);
+                const start = toMinutes(custom.startTime);
+                const end = toMinutes(custom.endTime);
+                if (t < start || t + step > end)
+                    continue;
+                if (custom.lunchStart && custom.lunchEnd && custom.lunchStart !== "00:00") {
+                    if (t < toMinutes(custom.lunchEnd) && t + step > toMinutes(custom.lunchStart))
+                        continue;
+                }
+            }
+            else {
+                if (!isTimeInTherapistShift(time, therapist, date, isSpecial, step, clinicTiming))
+                    continue;
+            }
             // Must not be on leave
             const tid = String(therapist._id);
             if (leaves.some((l) => l.therapistId === tid && l.type === "full"))
@@ -1033,7 +1127,19 @@ export async function getAvailableSlots(department, date) {
         const availableCount = freeTherapistsAtSlot.length;
         const totalTherapists = activeWorkingTherapists.filter((t) => {
             const isSpecial = isTherapistSpecialAvailable(t.name, specialNames);
-            return isTimeInTherapistShift(time, t, date, isSpecial);
+            const custom = customTimingMap.get(t.name);
+            if (custom) {
+                const tm = toMinutes(time);
+                const st = Math.max(15, Number(custom.slotDurationMinutes) || defaultStep);
+                if (tm < toMinutes(custom.startTime) || tm + st > toMinutes(custom.endTime))
+                    return false;
+                if (custom.lunchStart && custom.lunchEnd && custom.lunchStart !== "00:00") {
+                    if (tm < toMinutes(custom.lunchEnd) && tm + st > toMinutes(custom.lunchStart))
+                        return false;
+                }
+                return true;
+            }
+            return isTimeInTherapistShift(time, t, date, isSpecial, defaultStep, clinicTiming);
         }).length;
         // GLOBAL SLOT LOCKING RULE:
         // If availableCount === 0 (all therapists booked globally or off), OMIT this slot completely!
@@ -1114,7 +1220,7 @@ export async function assignTherapist(department, date, time) {
         const isSpecial = isTherapistSpecialAvailable(t.name, specialNames);
         if (isSpecial)
             return true;
-        const normalShift = getTherapistShiftForDate(t.name, date);
+        const normalShift = getTherapistShiftForDate(t.name, date, false, t);
         if (!normalShift)
             return false;
         return !isTherapistUnavailable(t.name, unavailNames);
