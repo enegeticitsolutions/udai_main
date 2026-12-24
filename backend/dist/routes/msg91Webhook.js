@@ -41,7 +41,12 @@ msg91WebhookRouter.post("/", async (req, res) => {
                 feeCharged: appointment.feeCharged ?? appointment.amount ?? 0,
                 amount: appointment.amount ?? appointment.feeCharged ?? 0,
                 bookingId: appointment.bookingId || "",
-                status: "confirmed",
+                status: ["paid", "completed", "captured"].includes(String(appointment.paymentStatus || "").toLowerCase())
+                    ? "confirmed"
+                    : "pending_payment",
+                paymentStatus: ["paid", "completed", "captured"].includes(String(appointment.paymentStatus || "").toLowerCase())
+                    ? "paid"
+                    : "pending",
                 bookingSource: "whatsapp",
             });
             console.log(`[MSG91 appointment webhook] Logged appointment payload to WebhookMessage`);

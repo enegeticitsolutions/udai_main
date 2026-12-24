@@ -29,6 +29,7 @@ export interface IChildSchedule extends Document {
   therapy_type?: string;
   slot_type?: "OTA" | "School";
   slotType?: "OTA" | "School";
+  session_fee?: number | null;
   recurring_slots: IRecurringSlot[];
   sessions?: IRecurringSlot[];
   status: "ACTIVE" | "PAUSED";
@@ -112,6 +113,10 @@ const ChildScheduleSchema = new Schema<IChildSchedule>(
       type: String,
       enum: ["OTA", "School"],
       default: "OTA",
+    },
+    session_fee: {
+      type: Number,
+      default: null,
     },
     recurring_slots: {
       type: [RecurringSlotSchema],

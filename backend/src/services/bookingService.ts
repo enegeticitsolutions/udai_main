@@ -856,7 +856,7 @@ export async function getActiveAppointmentsForDate(date: string): Promise<any[]>
     if (db) {
       const docs = await db.collection("appointments").find({
         appointmentDate: date,
-        bookingStatus: { $nin: ["cancelled", "rejected"] },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
       }).toArray();
       return docs;
     }

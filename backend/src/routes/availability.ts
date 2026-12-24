@@ -226,9 +226,9 @@ availabilityRouter.get("/holidays", async (_req: Request, res: Response) => {
  */
 availabilityRouter.post("/holidays", async (req: Request, res: Response) => {
   try {
-    const { date, title, reason } = req.body || {};
-    if (!date || !title) {
-      res.status(400).json({ success: false, message: "date and title are required" });
+    const { date, title, reason, type, isActive } = req.body || {};
+    if (!date || (!title && !reason)) {
+      res.status(400).json({ success: false, message: "date and title/reason are required" });
       return;
     }
     await connectMongoDb();
@@ -238,13 +238,22 @@ availabilityRouter.post("/holidays", async (req: Request, res: Response) => {
       return;
     }
     const cleanDate = String(date).trim();
-    const cleanTitle = String(title).trim();
+    const cleanTitle = String(title || reason).trim();
     const cleanReason = String(reason || title).trim();
+    const allowedTypes = new Set(["public_holiday", "clinic_leave", "emergency_leave"]);
+    const cleanType = allowedTypes.has(String(type)) ? String(type) : "public_holiday";
     const now = new Date();
     await db.collection("clinicholidays").updateOne(
       { date: cleanDate },
       {
-        $set: { date: cleanDate, title: cleanTitle, reason: cleanReason, updatedAt: now },
+        $set: {
+          date: cleanDate,
+          type: cleanType,
+          title: cleanTitle,
+          reason: cleanReason,
+          isActive: isActive !== false,
+          updatedAt: now,
+        },
         $setOnInsert: { createdAt: now },
       },
       { upsert: true }

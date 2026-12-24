@@ -449,6 +449,7 @@ export async function updateSchedule(id: string, updates: Record<string, any>) {
     "notes",
     "slot_type",
     "slotType",
+    "session_fee",
   ];
 
   const cleanUpdates: Record<string, any> = { updatedAt: new Date() };

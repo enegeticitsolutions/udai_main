@@ -70,6 +70,10 @@ const ChildScheduleSchema = new Schema({
         enum: ["OTA", "School"],
         default: "OTA",
     },
+    session_fee: {
+        type: Number,
+        default: null,
+    },
     recurring_slots: {
         type: [RecurringSlotSchema],
         validate: {

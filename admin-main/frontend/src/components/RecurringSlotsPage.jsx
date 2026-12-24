@@ -359,6 +359,7 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
   }, [liveTherapists]);
 
   const [schedules, setSchedules] = useState([]);
+  const [walletsMap, setWalletsMap] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [savingCell, setSavingCell] = useState(null); // { id, field }
@@ -477,6 +478,21 @@ export default function RecurringSlotsPage({ therapists: propTherapists = [], on
       showToast("Error updating shift settings");
     }
   };
+
+  useEffect(() => {
+    fetch("/api/admin/wallets")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (j?.data) {
+          const next = {};
+          j.data.forEach((w) => {
+            if (w.phone) next[String(w.phone).slice(-10)] = w;
+          });
+          setWalletsMap(next);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   // Inline editing active cell tracker: { id, field }
   const [editingCell, setEditingCell] = useState(null);
@@ -2801,7 +2817,7 @@ return (
                   <Button onClick={handleSimulateReply1} style={{ background: "#25D366", borderColor: "#25D366", color: "#fff" }}>
                     👉 Simulate Reply "1" (Confirm All)
                   </Button>
-                  <Button variant="secondary" onClick={() => alert("Parent requested reschedule: admin notified via WhatsApp Messages tab.")}>
+                  <Button variant="secondary" onClick={() => alert("Parent requested reschedule: admin notified via Booked Appointment tab.")}>
                     👉 Simulate Reply "2" (Request Change)
                   </Button>
                 </div>
@@ -3035,6 +3051,14 @@ return (
                     value={newRowData.parent_phone}
                     onChange={(e) => setNewRowData((d) => ({ ...d, parent_phone: e.target.value }))}
                     style={{ width: "100%", padding: "6px 8px", borderRadius: 6, border: "1px solid var(--accent)", fontFamily: "monospace" }}
+                  />
+                  <input
+                    type="number"
+                    min="0"
+                    placeholder="Fee / Session ₹ (e.g. 500, 600)"
+                    value={newRowData.session_fee || ""}
+                    onChange={(e) => setNewRowData((d) => ({ ...d, session_fee: e.target.value ? Number(e.target.value) : null }))}
+                    style={{ width: "100%", padding: "6px 8px", borderRadius: 6, border: "1px solid var(--accent)", fontSize: 12 }}
                   />
                   <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 2 }}>
                     <span style={{ fontSize: 11, fontWeight: 700, color: "var(--muted)" }}>Type:</span>
@@ -3520,6 +3544,88 @@ return (
                               💬 WA
                             </a>
                           )}
+                        </div>
+
+                        {/* Dedicated Price Per Session Row */}
+                        <div style={{ marginTop: 6 }}>
+                          {editingCell?.id === id && editingCell?.field === "session_fee" ? (
+                            <input
+                              ref={editInputRef}
+                              type="number"
+                              min="0"
+                              placeholder="Price per session (₹)"
+                              value={tempValue}
+                              onChange={(e) => setTempValue(e.target.value)}
+                              onBlur={() => handleCellSave(id, "session_fee", tempValue ? Number(tempValue) : null)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") handleCellSave(id, "session_fee", tempValue ? Number(tempValue) : null);
+                                if (e.key === "Escape") setEditingCell(null);
+                              }}
+                              style={{
+                                width: 165,
+                                padding: "4px 8px",
+                                borderRadius: 6,
+                                border: "2px solid var(--accent)",
+                                outline: "none",
+                                fontSize: 12,
+                                fontWeight: 700,
+                              }}
+                            />
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCell({ id, field: "session_fee" });
+                                setTempValue(schedule.session_fee ? String(schedule.session_fee) : "");
+                              }}
+                              style={{
+                                fontSize: 12,
+                                padding: "4px 10px",
+                                borderRadius: 6,
+                                background: schedule.session_fee ? "#fef3c7" : "#eff6ff",
+                                color: schedule.session_fee ? "#92400e" : "#1d4ed8",
+                                border: schedule.session_fee ? "1px solid #f59e0b" : "1px solid #93c5fd",
+                                fontWeight: 700,
+                                cursor: "pointer",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 5,
+                                whiteSpace: "nowrap",
+                              }}
+                              title="Click to set/edit price per session (₹) for this child"
+                            >
+                              {savingCell?.id === id && savingCell?.field === "session_fee"
+                                ? "Saving..."
+                                : schedule.session_fee
+                                ? `💰 Price per session: ₹${schedule.session_fee} ✎`
+                                : "💰 Set Price per session (₹)"}
+                            </button>
+                          )}
+                          {(() => {
+                            const last10 = String(schedule.parent_phone || "").replace(/\D/g, "").slice(-10);
+                            const w = last10.length === 10 ? walletsMap[last10] : null;
+                            if (!w || Number(w.balance || 0) <= 0) return null;
+                            return (
+                              <span
+                                style={{
+                                  marginLeft: 6,
+                                  fontSize: 11.5,
+                                  padding: "3px 8px",
+                                  borderRadius: 6,
+                                  background: "#ecfdf5",
+                                  color: "#065f46",
+                                  border: "1px solid #6ee7b7",
+                                  fontWeight: 700,
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 3,
+                                }}
+                                title="Child Wallet credit from cancelled paid bookings (auto-adjusted or refundable in Booked Appointment)"
+                              >
+                                👛 Wallet: ₹{w.balance}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
                     </div>

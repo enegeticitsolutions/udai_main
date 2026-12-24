@@ -7,6 +7,8 @@ import Razorpay from "razorpay";
 import { config } from "../config.js";
 import { calculateAppointmentFee, normalizeAppointmentDate, saveMsg91Appointment } from "../services/msg91AppointmentService.js";
 import { getAvailableDates, getAvailableSlots, getDepartments, normalizeDepartment } from "../services/bookingService.js";
+import { getAllClinicHolidays, getClinicHolidayForDate } from "../models/ClinicHoliday.js";
+import { getAllClinicTimings } from "../models/ClinicTiming.js";
 import { WebhookMessage } from "../models/WebhookMessage.js";
 import { connectMongoDb, getMongoDb, isMongoConnected } from "../lib/mongodb.js";
 import { msg91WebhookMiddleware } from "../whatsapp/webhookGuard.js";
@@ -318,9 +320,20 @@ export function formatRoutineSummary(slots: any[], defaultTherapy: string = "The
     return parseTimeToMinutes(a.start_time) - parseTimeToMinutes(b.start_time);
   });
 
-  // Format each session: • [Day / Date]: [Start Time] - [End Time] - [Session Name]
+  // Format each session: • [Day (DD MMM YYYY)]: [Start Time] - [End Time] - [Session Name]
   const entries = normalized.map((s) => {
-    const dayLabel = s.day || s.date;
+    let dateLabel = "";
+    if (s.date && /^\d{4}-\d{2}-\d{2}$/.test(s.date)) {
+      const [yy, mm, dd] = s.date.split("-").map(Number);
+      const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+      dateLabel = new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        timeZone: "Asia/Kolkata",
+      }).format(dt);
+    }
+    const dayLabel = s.day && dateLabel ? `${s.day} (${dateLabel})` : s.day || dateLabel || s.date;
     const startFormatted = formatTime12Hour(s.start_time);
     const endFormatted = formatTime12Hour(s.end_time);
     const sessionFormatted = cleanSessionName(s.therapy_name);
@@ -545,6 +558,24 @@ const handleSlots = async (req: any, res: any, next: any) => {
         totalTherapists: slot.totalTherapists,
       }));
 
+    if (formattedSlots.length === 0 && date) {
+      const holiday = await getClinicHolidayForDate(date);
+      if (holiday) {
+        const reasonText = holiday.reason || holiday.title || "Clinic Holiday";
+        const holidayMessage =
+          holiday.type === "public_holiday"
+            ? `Clinic closed for public holiday: ${reasonText}`
+            : `Clinic closed: ${reasonText}`;
+        res.status(200).json({
+          success: true,
+          status: "success",
+          data: [],
+          message: holidayMessage,
+        });
+        return;
+      }
+    }
+
     res.status(200).json({ success: true, status: "success", data: formattedSlots });
   } catch (error) {
     next(error);
@@ -592,6 +623,37 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
         payment_confirmed: false,
         status: "cancelled",
         message: "Order cancelled or failed; booking not created.",
+      });
+    }
+
+    // 0b. Guard against random plain-text chat messages (e.g. "Hi", "ok") hitting /booking without any booking intent
+    const hasPlainTextOnly = Boolean(
+      (rawBody.text?.body || rawBody.message || nestedData.text?.body || nestedData.message) &&
+      !rawBody.appointmentDate &&
+      !rawBody.appointment_date &&
+      !rawBody.date &&
+      !nestedData.appointmentDate &&
+      !nestedData.appointment_date &&
+      !nestedData.date &&
+      !rawBody.service &&
+      !rawBody.department &&
+      !nestedData.service &&
+      !nestedData.department &&
+      !rawBody.interactive &&
+      !nestedData.interactive &&
+      !rawBody.requested_count &&
+      !rawBody.total_sessions &&
+      !nestedData.requested_count &&
+      !nestedData.total_sessions
+    );
+    if (hasPlainTextOnly) {
+      console.warn("[MSG91 Booking] Ignored plain text message without booking fields — NOT creating booking.");
+      return res.status(200).json({
+        success: false,
+        booking_confirmed: false,
+        payment_confirmed: false,
+        status: "ignored",
+        message: "Plain text message ignored; booking requires slot selection and payment.",
       });
     }
 
@@ -781,6 +843,11 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
     appointment.department = finalDepartment;
     appointment.rawDepartment = finalDepartment;
 
+    const isPaidNow = ["paid", "completed", "captured"].includes(
+      String(appointment.paymentStatus || "").toLowerCase().trim()
+    );
+    const resolvedBookingStatus = isPaidNow ? "confirmed" : "pending_payment";
+
     // 3. Update ONLY the specific incoming webhook document for this session in db.collection("webhookmessages") using its exact _id
     try {
       if (db && targetWebhookId) {
@@ -801,8 +868,9 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
               concern: appointment.mainConcern || "",
               assignedTherapist: appointment.therapistName,
               assignedTherapistId: appointment.therapistId,
-              status: "confirmed",
-              bookingStatus: "confirmed",
+              status: resolvedBookingStatus,
+              bookingStatus: resolvedBookingStatus,
+              paymentStatus: isPaidNow ? "paid" : "pending",
               session_frequency: appointment.session_frequency || "",
               totalSessions: appointment.totalSessions || 1,
               sessionSchedule: (appointment as any).sessionSchedule || [],
@@ -836,7 +904,8 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
           concern: appointment.mainConcern || "",
           assignedTherapist: appointment.therapistName,
           assignedTherapistId: appointment.therapistId || undefined,
-          status: "confirmed",
+          status: resolvedBookingStatus,
+          paymentStatus: isPaidNow ? "paid" : "pending",
           session_frequency: appointment.session_frequency || "",
           totalSessions: appointment.totalSessions || 1,
           sessionSchedule: (appointment as any).sessionSchedule || [],
@@ -962,6 +1031,7 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
               $set: {
                 paymentUrl,
                 paymentLinkId,
+                razorpayPaymentLinkId: paymentLinkId,
                 paymentStatus: "pending",
                 updatedAt: new Date().toISOString(),
               },
@@ -987,11 +1057,24 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
       console.error("❌ [MSG91 Booking] Failed to create Razorpay payment link:", rzpErr?.message || rzpErr);
     }
 
+    const perSessionPrice =
+      appointment.totalSessions && appointment.totalSessions > 0
+        ? Math.round(Number(fee) / appointment.totalSessions)
+        : Number(fee);
+    const startDateFormatted = appointment.appointmentDate
+      ? formatStartDateLabel(appointment.appointmentDate)
+      : "";
+
     res.status(200).json({
       success: true,
       status: "success",
       bookingId: appointment.bookingId,
       fee: fee,
+      total_amount: fee,
+      total_sessions: appointment.totalSessions || 1,
+      per_session_price: perSessionPrice,
+      start_date: startDateFormatted,
+      routine_summary: (appointment as any).sessionScheduleText || "",
       paymentUrl: paymentUrl,
       paymentLinkId: paymentLinkId,
       data: {
@@ -999,6 +1082,11 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
         paymentUrl,
         paymentLinkId,
         fee,
+        total_amount: fee,
+        total_sessions: appointment.totalSessions || 1,
+        per_session_price: perSessionPrice,
+        start_date: startDateFormatted,
+        routine_summary: (appointment as any).sessionScheduleText || "",
       },
       message: duplicate ? "Booking record updated successfully" : "Booking saved successfully",
     });
@@ -1081,6 +1169,37 @@ msg91BookingRouter.all("/calculate-fee", async (req, res) => {
     // Only lock to Counselling if patient is strictly a new first-time patient!
     const department = isNew ? "Child and Parental Counselling" : normalizeDepartment(rawDept);
     const session_frequency = String(data.session_frequency ?? data.sessionFrequency ?? data.frequency ?? "").trim();
+
+    if (cleanPhone) {
+      const db = isMongoConnected() ? getMongoDb() : mongoose.connection.db;
+      const pmsLookup = await lookupPmsChildSchedule(db, cleanPhone);
+      if (pmsLookup?.primaryDoc && pmsLookup.allSlots.length > 0 && !session_frequency) {
+        const totalSessions = pmsLookup.allSlots.length;
+        const customFee = Number(pmsLookup.primaryDoc.session_fee ?? pmsLookup.primaryDoc.sessionFee ?? 0);
+        const perSessionPrice = customFee > 0 ? customFee : 1500;
+        const amount = perSessionPrice * totalSessions;
+        console.log(`[calculate-fee] Prescribed schedule for ${cleanPhone}: ${totalSessions} × ₹${perSessionPrice} = ₹${amount}`);
+        return res.json({
+          success: true,
+          amount,
+          totalSessions,
+          total_sessions: totalSessions,
+          feeCharged: amount,
+          fee: amount,
+          total_amount: amount,
+          per_session_price: perSessionPrice,
+          sessions: totalSessions,
+          data: {
+            amount,
+            totalSessions,
+            total_sessions: totalSessions,
+            feeCharged: amount,
+            total_amount: amount,
+            per_session_price: perSessionPrice,
+          },
+        });
+      }
+    }
 
     const { amount, totalSessions, feeCharged } = calculateAppointmentFee({
       isNew,
@@ -1636,7 +1755,25 @@ msg91BookingRouter.all(["/check-patient-status", "/msg91/check-patient-status"],
 
       therapyName = Array.from(therapiesSet).join(", ") || recurringChild?.therapy_type || recurringChild?.therapy_name || "";
       totalPrescribed = allCombinedSlots.length;
-      routineSummary = formatRoutineSummary(allCombinedSlots, therapyName);
+
+      const [allHolidays, allTimings] = await Promise.all([
+        getAllClinicHolidays(),
+        getAllClinicTimings("clinic"),
+      ]);
+      const closedDateSet = new Set(
+        allHolidays.filter((h) => h.isActive !== false).map((h) => String(h.date).trim())
+      );
+      const closedDayNames = new Set(
+        allTimings
+          .filter((t) => t.isOpen === false)
+          .map((t) => String(t.dayOfWeek || "").trim().toLowerCase())
+      );
+      const slotsWithOpenDates = allCombinedSlots.map((s: any) => {
+        const dayStr = String(s.day_of_week || s.day || s.dayName || "").trim();
+        const openDate = dayStr ? getNextOpenDateForDay(dayStr, closedDateSet, closedDayNames) : "";
+        return { ...s, date: openDate || s.date || "" };
+      });
+      routineSummary = formatRoutineSummary(slotsWithOpenDates, therapyName);
     }
 
     // Extract exact child name strictly from database row
@@ -1658,6 +1795,10 @@ msg91BookingRouter.all(["/check-patient-status", "/msg91/check-patient-status"],
         : "";
 
       console.log(`--> MSG91 HIT: Status Code sent: 200 OK for phone=${cleanPhone} (Frequent/routine patient: "${exactDbName}", Therapy: "${therapyName}", Upcoming: "${upcomingDates}")`);
+      const customFee = Number(pmsLookup.primaryDoc?.session_fee ?? pmsLookup.primaryDoc?.sessionFee ?? 0);
+      const effectiveFee = customFee > 0 ? customFee : 1500;
+      const estimatedTotalAmount = totalPrescribed * effectiveFee;
+
       return res.status(200).json({
         success: true,
         isNew: false,
@@ -1682,6 +1823,9 @@ msg91BookingRouter.all(["/check-patient-status", "/msg91/check-patient-status"],
         slots_summary: routineSummary,
         total_prescribed: totalPrescribed,
         totalPrescribed: totalPrescribed,
+        session_fee: effectiveFee,
+        per_session_fee: effectiveFee,
+        total_amount: estimatedTotalAmount,
         upcoming_dates: upcomingDates,
         status: "returning",
         phone: cleanPhone,
@@ -1940,6 +2084,50 @@ function getNextDateForDay(dayName: string): string {
   return `${y}-${m}-${d}`;
 }
 
+function getNextOpenDateForDay(
+  dayName: string,
+  closedDateSet: Set<string>,
+  closedDayNames: Set<string>
+): string {
+  const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+  const normalizedDay = dayName.trim().toLowerCase();
+  const targetIdx = days.indexOf(normalizedDay);
+  const nowIST = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+  if (targetIdx === -1) {
+    return `${nowIST.getFullYear()}-${String(nowIST.getMonth() + 1).padStart(2, "0")}-${String(nowIST.getDate()).padStart(2, "0")}`;
+  }
+  const currentIdx = nowIST.getDay();
+  let diff = targetIdx - currentIdx;
+  if (diff <= 0) diff += 7;
+  for (let week = 0; week < 16; week++) {
+    const candidate = new Date(nowIST);
+    candidate.setDate(nowIST.getDate() + diff + week * 7);
+    const y = candidate.getFullYear();
+    const m = String(candidate.getMonth() + 1).padStart(2, "0");
+    const d = String(candidate.getDate()).padStart(2, "0");
+    const ymd = `${y}-${m}-${d}`;
+    const candDayName = days[candidate.getDay()];
+    if (!closedDayNames.has(candDayName) && !closedDateSet.has(ymd)) {
+      return ymd;
+    }
+  }
+  return getNextDateForDay(dayName);
+}
+
+function formatStartDateLabel(ymd: string): string {
+  if (!ymd) return "";
+  const [y, m, d] = ymd.split("-").map(Number);
+  if (!y || !m || !d) return ymd;
+  const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  return new Intl.DateTimeFormat("en-GB", {
+    weekday: "long",
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+    timeZone: "Asia/Kolkata",
+  }).format(dt);
+}
+
 /**
  * POST /api/msg91/custom-slots-handler & /msg91/custom-slots-handler
  *
@@ -2113,6 +2301,9 @@ async function handleCustomSlots(req: Request, res: Response) {
       const startTime = String(s.start_time || s.time || "").trim();
       const endTime = String(s.end_time || s.endTime || calculateEndTime(startTime)).trim();
       const slotTherapy = String(s.therapy_name || s.therapy_type || s.department || department || "Therapy").trim();
+      const slotTherapist = String(
+        s.therapist_id || s.therapistId || s.therapist_name || scheduleDoc.therapist_id || scheduleDoc.therapist_name || ""
+      ).trim();
       const label = `${day} ${startTime}-${endTime}: ${slotTherapy}`;
       const display = `${day} • ${startTime}-${endTime}: ${slotTherapy}`;
       return {
@@ -2123,6 +2314,7 @@ async function handleCustomSlots(req: Request, res: Response) {
         end_time: endTime,
         therapy_name: slotTherapy,
         therapy_type: slotTherapy,
+        therapist_name: slotTherapist,
         label,
         display,
       };
@@ -2250,7 +2442,11 @@ async function handleCustomSlots(req: Request, res: Response) {
         }
 
         if (finalizedSlots.length !== requestedCount) {
-          return res.status(200).json({
+          const customFee = Number(pmsLookup.primaryDoc?.session_fee ?? pmsLookup.primaryDoc?.sessionFee ?? 0);
+      const effectiveFee = customFee > 0 ? customFee : 1500;
+      const estimatedTotalAmount = totalPrescribed * effectiveFee;
+
+      return res.status(200).json({
             success: true,
             ready_for_payment: false,
             mode: "SELECT",
@@ -2270,7 +2466,11 @@ async function handleCustomSlots(req: Request, res: Response) {
         }
 
         if (finalizedSlots.length !== requestedCount) {
-          return res.status(200).json({
+          const customFee = Number(pmsLookup.primaryDoc?.session_fee ?? pmsLookup.primaryDoc?.sessionFee ?? 0);
+      const effectiveFee = customFee > 0 ? customFee : 1500;
+      const estimatedTotalAmount = totalPrescribed * effectiveFee;
+
+      return res.status(200).json({
             success: true,
             ready_for_payment: false,
             mode: "SKIP",
@@ -2284,20 +2484,50 @@ async function handleCustomSlots(req: Request, res: Response) {
       }
     }
 
-    // 6. Dynamic Pricing Calculation: totalPayable = requested_count * 1500
-    const totalPayable = requestedCount * 1500;
+    // 6. Dynamic Pricing Calculation: use child's admin-configured session_fee if set, else fallback 1500
+    const customFeePerSession = Number(
+      scheduleDoc?.session_fee ?? scheduleDoc?.sessionFee ?? pmsLookup?.primaryDoc?.session_fee ?? 0
+    );
+    const effectivePerSessionFee = customFeePerSession > 0 ? customFeePerSession : 1500;
+    const grossPayable = requestedCount * effectivePerSessionFee;
+    const walletDoc = await db.collection("childwallets").findOne({ phone: cleanPhone }).catch(() => null);
+    const walletBalance = Number(walletDoc?.balance || 0);
+    const walletUsed = Math.min(walletBalance, grossPayable);
+    const totalPayable = Math.max(0, grossPayable - walletUsed);
     const routineSummary = formatRoutineSummary(finalizedSlots, department);
 
     const uniqueBookingId = `ROUTINE-${Date.now()}-${randomUUID().slice(0, 6).toUpperCase()}`;
 
-    // 7. Generate Razorpay payment link for totalPayable
+    // If wallet covers 100% of grossPayable, deduct immediately
+    if (walletUsed > 0 && totalPayable === 0) {
+      const nowIso = new Date().toISOString();
+      await db.collection("childwallets").updateOne(
+        { phone: cleanPhone, balance: { $gte: walletUsed } },
+        {
+          $inc: { balance: -walletUsed },
+          $set: { updatedAt: nowIso },
+          $push: {
+            transactions: {
+              id: `WLT-DB-${Date.now()}`,
+              type: "debit",
+              amount: walletUsed,
+              reason: `Full payment via wallet (${uniqueBookingId})`,
+              bookingId: uniqueBookingId,
+              createdAt: nowIso,
+            },
+          } as any,
+        }
+      );
+    }
+
+    // 7. Generate Razorpay payment link for totalPayable (if > 0)
     let paymentUrl = "";
     let paymentLinkId = "";
 
     const keyId = process.env.RAZORPAY_KEY_ID || config.razorpayKeyId;
     const keySecret = process.env.RAZORPAY_KEY_SECRET || config.razorpayKeySecret;
 
-    if (keyId && keySecret) {
+    if (totalPayable > 0 && keyId && keySecret) {
       try {
         const razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
         const customerContact = cleanPhone.startsWith("+") ? cleanPhone : `+91${cleanPhone.slice(-10)}`;
@@ -2326,6 +2556,7 @@ async function handleCustomSlots(req: Request, res: Response) {
             phone: cleanPhone,
             totalSessions: String(requestedCount),
             totalPayable: String(totalPayable),
+            walletUsed: String(walletUsed),
             source: "msg91_custom_slots_handler",
           },
         };
@@ -2343,13 +2574,40 @@ async function handleCustomSlots(req: Request, res: Response) {
 
     // 8. Persist Booking Record to routineBookings and appointments collections
     const todayStr = new Date().toISOString().slice(0, 10);
+    const [allHolidays, allTimings] = await Promise.all([
+      getAllClinicHolidays(),
+      getAllClinicTimings("clinic"),
+    ]);
+    const closedDateSet = new Set(
+      allHolidays.filter((h) => h.isActive !== false).map((h) => String(h.date).trim())
+    );
+    const closedDayNames = new Set(
+      allTimings
+        .filter((t) => t.isOpen === false)
+        .map((t) => String(t.dayOfWeek || "").trim().toLowerCase())
+    );
     const sessionSchedule = finalizedSlots.map((s: any, idx: number) => ({
       sessionNumber: idx + 1,
       day: s.day_of_week,
       time: s.start_time,
       endTime: s.end_time || "",
-      date: getNextDateForDay(s.day_of_week),
+      date: getNextOpenDateForDay(s.day_of_week, closedDateSet, closedDayNames),
+      department: s.therapy_name || s.therapy_type || department,
+      therapistName: s.therapist_name || therapistName,
+      completed: false,
     }));
+    const finalizedTherapists = Array.from(
+      new Set(finalizedSlots.map((s: any) => s.therapist_name).filter(Boolean))
+    ).join(", ") || therapistName;
+    const finalizedDepartments = Array.from(
+      new Set(finalizedSlots.map((s: any) => s.therapy_name || s.therapy_type).filter(Boolean))
+    ).join(", ") || department;
+    const sortedSessionDates = sessionSchedule
+      .map((s: any) => s.date)
+      .filter(Boolean)
+      .sort();
+    const startDateYMD = sortedSessionDates[0] || todayStr;
+    const formattedStartDate = formatStartDateLabel(startDateYMD);
 
     const bookingRecord = {
       bookingId: uniqueBookingId,
@@ -2365,11 +2623,12 @@ async function handleCustomSlots(req: Request, res: Response) {
       selectedDays: routineSummary,
       selected_days: routineSummary,
       booking_date: todayStr,
-      appointmentDate: sessionSchedule[0]?.date || todayStr,
+      appointmentDate: startDateYMD,
+      start_date: formattedStartDate,
       appointmentTime: finalizedSlots[0]?.start_time || "10:00",
-      department: department,
-      therapy_type: department,
-      therapistName: therapistName,
+      department: finalizedDepartments,
+      therapy_type: finalizedDepartments,
+      therapistName: finalizedTherapists,
       therapistId: therapistId,
       status: "pending_payment",
       bookingStatus: "pending_payment",
@@ -2422,13 +2681,15 @@ async function handleCustomSlots(req: Request, res: Response) {
         parentName: parentName,
         appointmentDate: bookingRecord.appointmentDate,
         appointmentTime: bookingRecord.appointmentTime,
-        department: department,
-        service: department,
+        department: finalizedDepartments,
+        service: finalizedDepartments,
         concern: bookingRecord.selectedPackage,
-        assignedTherapist: therapistName,
+        assignedTherapist: finalizedTherapists,
         assignedTherapistId: therapistId,
         status: "pending_payment",
         paymentStatus: "pending",
+        paymentLinkId: paymentLinkId,
+        razorpayPaymentLinkId: paymentLinkId,
         session_frequency: bookingRecord.selectedPackage,
         totalSessions: requestedCount,
         sessionSchedule: sessionSchedule,
@@ -2447,6 +2708,8 @@ async function handleCustomSlots(req: Request, res: Response) {
       success: true,
       ready_for_payment: true,
       child_name: childName,
+      name_of_child: childName,
+      start_date: formattedStartDate,
       department: department,
       total_sessions: requestedCount,
       total_amount: totalPayable,
@@ -2459,6 +2722,8 @@ async function handleCustomSlots(req: Request, res: Response) {
         success: true,
         ready_for_payment: true,
         child_name: childName,
+        name_of_child: childName,
+        start_date: formattedStartDate,
         department: department,
         total_sessions: requestedCount,
         total_amount: totalPayable,

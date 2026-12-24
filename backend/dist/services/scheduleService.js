@@ -386,6 +386,7 @@ export async function updateSchedule(id, updates) {
         "notes",
         "slot_type",
         "slotType",
+        "session_fee",
     ];
     const cleanUpdates = { updatedAt: new Date() };
     for (const key of Object.keys(updates)) {

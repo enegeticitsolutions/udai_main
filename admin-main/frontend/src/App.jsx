@@ -83,7 +83,7 @@ const roleSections = {
     "Dashboard",
     "Admin Management",
     // "WhatsApp Appointments",
-    "WhatsApp Messages",
+    "Booked Appointment",
     "Orders / Purchases",
     "Corporate Inquiries",
     "Donations",
@@ -107,7 +107,7 @@ const roleSections = {
   admin: [
     "Dashboard",
     // "WhatsApp Appointments",
-    "WhatsApp Messages",
+    "Booked Appointment",
     "Orders / Purchases",
     "Corporate Inquiries",
     "Donations",
@@ -130,7 +130,7 @@ const roleSections = {
   ],
   editor: [
     // "WhatsApp Appointments",
-    "WhatsApp Messages",
+    "Booked Appointment",
     "Corporate Inquiries",
     "Therapist Management",
     "Availability Manager",
@@ -2126,7 +2126,7 @@ export default function App() {
         );
       // case "WhatsApp Appointments":
       //   return <WhatsAppBookingsPage bookings={whatsappBookings} />;
-      case "WhatsApp Messages":
+      case "Booked Appointment":
         return <WhatsAppMessagesPage />;
       case "Subscribe":
         return (

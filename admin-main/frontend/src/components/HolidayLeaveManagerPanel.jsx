@@ -26,6 +26,7 @@ export default function HolidayLeaveManagerPanel({ dynamicRoster = [], therapist
   const [liveTherapists, setLiveTherapists] = useState(therapists);
   const [localToast, setLocalToast] = useState("");
   const [holidayDate, setHolidayDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [holidayType, setHolidayType] = useState("public_holiday");
   const [holidayTitle, setHolidayTitle] = useState("");
 
   const notify = (msg) => {
@@ -197,9 +198,18 @@ export default function HolidayLeaveManagerPanel({ dynamicRoster = [], therapist
             onChange={(e) => setHolidayDate(e.target.value)}
             style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 13 }}
           />
+          <select
+            value={holidayType}
+            onChange={(e) => setHolidayType(e.target.value)}
+            style={{ padding: "7px 10px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 13, background: "#fff" }}
+          >
+            <option value="public_holiday">Public Holiday</option>
+            <option value="clinic_leave">Clinic Leave</option>
+            <option value="emergency_leave">Emergency Leave</option>
+          </select>
           <input
             type="text"
-            placeholder="Holiday / Function name (e.g. Diwali)"
+            placeholder="Reason (e.g. Christmas, Staff Meeting)"
             value={holidayTitle}
             onChange={(e) => setHolidayTitle(e.target.value)}
             style={{ flex: 1, minWidth: 160, padding: "7px 10px", borderRadius: 8, border: "1px solid #cbd5e1", fontSize: 13 }}
@@ -208,10 +218,16 @@ export default function HolidayLeaveManagerPanel({ dynamicRoster = [], therapist
             onClick={async () => {
               if (!holidayDate || !holidayTitle.trim()) return;
               try {
-                const res = await saveClinicHoliday({ date: holidayDate, title: holidayTitle.trim() });
+                const res = await saveClinicHoliday({
+                  date: holidayDate,
+                  type: holidayType,
+                  title: holidayTitle.trim(),
+                  reason: holidayTitle.trim(),
+                  isActive: true,
+                });
                 if (Array.isArray(res?.data)) setHolidays(res.data);
                 setHolidayTitle("");
-                notify(`Holiday added for ${holidayDate} — WhatsApp bookings auto-closed!`);
+                notify(`Holiday/Leave added for ${holidayDate} — WhatsApp bookings auto-closed!`);
                 if (onChanged) onChanged();
               } catch (err) {
                 notify("Failed to save holiday: " + (err?.message || "Error"));
@@ -227,7 +243,15 @@ export default function HolidayLeaveManagerPanel({ dynamicRoster = [], therapist
             <div style={{ fontSize: 12.5, color: "#6b7280" }}>No upcoming clinic holidays scheduled.</div>
           ) : (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              {holidays.map((h) => (
+              {holidays.map((h) => {
+                const hType = h.type || "public_holiday";
+                const badgeStyle =
+                  hType === "emergency_leave"
+                    ? { bg: "#fee2e2", color: "#991b1b", label: "Emergency Leave" }
+                    : hType === "clinic_leave"
+                    ? { bg: "#fef3c7", color: "#92400e", label: "Clinic Leave" }
+                    : { bg: "#ede9fe", color: "#5b21b6", label: "Public Holiday" };
+                return (
                 <span
                   key={h.date}
                   style={{
@@ -243,7 +267,10 @@ export default function HolidayLeaveManagerPanel({ dynamicRoster = [], therapist
                     color: "#5b21b6",
                   }}
                 >
-                  <span>🎉 {h.date} — {h.title}</span>
+                  <span style={{ padding: "2px 6px", borderRadius: 999, fontSize: 10.5, fontWeight: 700, background: badgeStyle.bg, color: badgeStyle.color }}>
+                    {badgeStyle.label}
+                  </span>
+                  <span>{h.date} — {h.reason || h.title}</span>
                   <button
                     type="button"
                     onClick={async () => {
@@ -258,7 +285,8 @@ export default function HolidayLeaveManagerPanel({ dynamicRoster = [], therapist
                     ✕
                   </button>
                 </span>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

@@ -459,6 +459,7 @@ export async function createSchedule(data) {
     therapy_type: derivedTherapyType,
     slot_type: data.slot_type || data.slotType || "OTA",
     slotType: data.slot_type || data.slotType || "OTA",
+    session_fee: Number(data.session_fee) > 0 ? Number(data.session_fee) : null,
     recurring_slots: finalSlots,
     sessions: finalSlots,
     status: (data.status || "ACTIVE").toUpperCase(),
@@ -532,6 +533,7 @@ export async function updateSchedule(id, updates) {
     "notes",
     "slot_type",
     "slotType",
+    "session_fee",
   ];
   const cleanUpdates = { updatedAt: new Date().toISOString() };
 

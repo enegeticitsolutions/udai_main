@@ -568,18 +568,76 @@ export async function saveMsg91Appointment(payload) {
     const digitsOnly = String(input.phoneNumber || "").replace(/\D/g, "");
     const cleanPhone = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : "";
     let priorBookings = 0;
-    // Fallback name lookup if patientName is missing / "Not specified"
-    if (db && cleanPhone && (!input.patientName || input.patientName === "Not specified")) {
+    // Fallback name & prescribed routine lookup
+    let matchedChildSchedule = null;
+    if (db && cleanPhone) {
         try {
             const phoneRegex = new RegExp(`${cleanPhone}$`);
-            const schedDoc = await db.collection("childschedules").findOne({
-                $or: [{ parent_phone: phoneRegex }, { phone: phoneRegex }],
-                child_name: { $exists: true, $nin: ["", "Not specified"] },
-            });
-            if (schedDoc?.child_name) {
-                input.patientName = String(schedDoc.child_name).trim();
-                if (!input.parentName && schedDoc.parent_name)
-                    input.parentName = String(schedDoc.parent_name).trim();
+            const phoneVariants = [
+                cleanPhone,
+                `+91${cleanPhone}`,
+                `91${cleanPhone}`,
+                `0${cleanPhone}`,
+            ];
+            const schedQuery = {
+                $or: [
+                    ...phoneVariants.flatMap((v) => [
+                        { parent_phone: v },
+                        { parentPhone: v },
+                        { phone: v },
+                        { phoneNumber: v },
+                        { mobile: v },
+                    ]),
+                    { parent_phone: phoneRegex },
+                    { parentPhone: phoneRegex },
+                    { phone: phoneRegex },
+                    { phoneNumber: phoneRegex },
+                ],
+            };
+            for (const collName of ["childSchedules", "childschedules"]) {
+                matchedChildSchedule = await db
+                    .collection(collName)
+                    .findOne({ ...schedQuery, status: { $regex: /^active$/i } })
+                    .catch(() => null);
+                if (!matchedChildSchedule) {
+                    matchedChildSchedule = await db.collection(collName).findOne(schedQuery).catch(() => null);
+                }
+                if (matchedChildSchedule)
+                    break;
+            }
+            if (!matchedChildSchedule) {
+                const { lookupPmsChildSchedule } = await import("../routes/msg91Booking.js");
+                const pmsLookup = await lookupPmsChildSchedule(db, cleanPhone);
+                if (pmsLookup?.primaryDoc) {
+                    matchedChildSchedule = {
+                        ...pmsLookup.primaryDoc,
+                        child_name: pmsLookup.exactName || pmsLookup.primaryDoc.child_name,
+                        parent_name: pmsLookup.parentName || pmsLookup.primaryDoc.parent_name,
+                        recurring_slots: pmsLookup.allSlots?.length ? pmsLookup.allSlots : pmsLookup.primaryDoc.recurring_slots,
+                    };
+                }
+            }
+        }
+        catch {
+            // ignore schedule lookup error
+        }
+    }
+    const isNameMissing = !input.patientName ||
+        input.patientName === "Not specified" ||
+        input.patientName.startsWith("{{") ||
+        input.patientName.startsWith("@");
+    if (db && cleanPhone && isNameMissing) {
+        try {
+            const phoneRegex = new RegExp(`${cleanPhone}$`);
+            const schedName = matchedChildSchedule?.child_name ||
+                matchedChildSchedule?.childName ||
+                matchedChildSchedule?.patientName;
+            if (schedName && String(schedName).trim() && String(schedName).trim() !== "Not specified") {
+                input.patientName = String(schedName).trim();
+                const schedParent = matchedChildSchedule?.parent_name || matchedChildSchedule?.parentName;
+                if ((!input.parentName || input.parentName.startsWith("{{")) && schedParent) {
+                    input.parentName = String(schedParent).trim();
+                }
             }
             else {
                 const prevNamedAppt = await db.collection("appointments").findOne({
@@ -629,8 +687,8 @@ export async function saveMsg91Appointment(payload) {
         }
     }
     // 1. Returning vs New Patient Determination:
-    // If ANY existing record exists (priorBookings > 0), isFirstSession MUST BE false and patient tag MUST BE Returning!
-    const isReturningPatient = priorBookings > 0 || isExplicitReturning;
+    // If ANY existing record or prescribed ChildSchedule exists, isFirstSession MUST BE false and patient tag MUST BE Returning!
+    const isReturningPatient = priorBookings > 0 || Boolean(matchedChildSchedule) || isExplicitReturning;
     const isStrictNewPatient = !isReturningPatient && (priorBookings === 0 || isExplicitFirst);
     const rawPayloadData = payloadData(payload);
     let rawDept = String(input.rawDepartment ||
@@ -645,6 +703,18 @@ export async function saveMsg91Appointment(payload) {
     // 2. REAL-TIME WHATSAPP SERVICE DETECTION:
     // If req.body.department is empty (""), undefined, starts with "@", or starts with "{{":
     // Look up latest incoming user message in db.collection("webhookmessages") for this user's phone within the last 15 mins.
+    const explicitPayloadDept = String(pick(rawPayloadData, "service", "department", "selectedService", "selected_service", "service_name", "selected_department", "therapy", "therapy_type", "dept", "specialization") ||
+        pick((payload ?? {}), "service", "department", "selectedService", "selected_service", "service_name", "selected_department", "therapy", "therapy_type", "dept") ||
+        rawPayloadData?.interactive?.list_reply?.title ||
+        rawPayloadData?.list_reply?.title ||
+        (payload ?? {})?.interactive?.list_reply?.title ||
+        (payload ?? {})?.list_reply?.title ||
+        "").trim();
+    const hasExplicitDept = Boolean(explicitPayloadDept) &&
+        !explicitPayloadDept.startsWith("@") &&
+        !explicitPayloadDept.startsWith("{{") &&
+        !explicitPayloadDept.includes("@") &&
+        !explicitPayloadDept.includes("{{");
     const isInvalidDept = !rawDept || rawDept.startsWith("@") || rawDept.startsWith("{{") || rawDept.includes("@") || rawDept.includes("{{");
     if (isInvalidDept || (rawDept.toLowerCase() === "child and parental counselling" && isReturningPatient)) {
         const detected = await detectDepartmentFromRecentMessages(cleanPhone, rawDept);
@@ -698,13 +768,94 @@ export async function saveMsg91Appointment(payload) {
     if (!input.appointmentTime || input.appointmentTime.trim() === "") {
         input.appointmentTime = availableSlots?.[0]?.time || "10:00";
     }
-    // Cross-Service Therapist Conflict Check (Global Busy Check)
+    // Check if returning/prescribed child has an active ChildSchedule and no explicit department was chosen
+    const prescribedRawSlots = Array.isArray(matchedChildSchedule?.recurring_slots)
+        ? matchedChildSchedule.recurring_slots
+        : Array.isArray(matchedChildSchedule?.sessions)
+            ? matchedChildSchedule.sessions
+            : [];
+    let prescribedSessionSchedule = [];
     let assigned = null;
-    try {
-        assigned = await allocateTherapistForBooking(targetDepartment, input.appointmentDate, input.appointmentTime);
+    if ((!hasExplicitDept || isInvalidDept) && prescribedRawSlots.length > 0) {
+        const deptSet = new Set();
+        const therapistSet = new Set();
+        const daysOrder = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+        const nowIST = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+        const { getAllClinicHolidays } = await import("../models/ClinicHoliday.js");
+        const { getAllClinicTimings } = await import("../models/ClinicTiming.js");
+        const [allHolidays, allTimings] = await Promise.all([
+            getAllClinicHolidays(),
+            getAllClinicTimings("clinic"),
+        ]);
+        const closedDateSet = new Set(allHolidays.filter((h) => h.isActive !== false).map((h) => String(h.date).trim()));
+        const closedDayNames = new Set(allTimings
+            .filter((t) => t.isOpen === false)
+            .map((t) => String(t.dayOfWeek || "").trim().toLowerCase()));
+        prescribedSessionSchedule = prescribedRawSlots.map((s, idx) => {
+            const dayRaw = String(s.day_of_week || s.dayOfWeek || s.day || "").trim();
+            const dayNorm = dayRaw ? dayRaw.charAt(0).toUpperCase() + dayRaw.slice(1).toLowerCase() : "";
+            const startTime = String(s.start_time || s.startTime || s.time || "10:00").trim();
+            const endTime = String(s.end_time || s.endTime || "").trim();
+            const slotDept = String(s.therapy_name || s.therapy_type || s.department || matchedChildSchedule?.therapy_type || "Therapy").trim();
+            const slotTherapist = String(s.therapist_id || s.therapistId || s.therapist_name || matchedChildSchedule?.therapist_id || matchedChildSchedule?.therapist_name || "").trim();
+            if (slotDept)
+                deptSet.add(slotDept);
+            if (slotTherapist)
+                therapistSet.add(slotTherapist);
+            // Compute next upcoming OPEN date for this day (skipping closed days and active clinic holidays)
+            let dateStr = input.appointmentDate;
+            const targetIdx = daysOrder.indexOf(dayRaw.toLowerCase());
+            if (targetIdx !== -1) {
+                let diff = targetIdx - nowIST.getDay();
+                if (diff <= 0)
+                    diff += 7;
+                for (let week = 0; week < 16; week++) {
+                    const cand = new Date(nowIST);
+                    cand.setDate(nowIST.getDate() + diff + week * 7);
+                    const ymd = `${cand.getFullYear()}-${String(cand.getMonth() + 1).padStart(2, "0")}-${String(cand.getDate()).padStart(2, "0")}`;
+                    const candDayName = daysOrder[cand.getDay()];
+                    if (!closedDayNames.has(candDayName) && !closedDateSet.has(ymd)) {
+                        dateStr = ymd;
+                        break;
+                    }
+                }
+            }
+            return {
+                sessionNumber: idx + 1,
+                day: dayNorm,
+                date: dateStr,
+                time: startTime,
+                endTime,
+                department: slotDept,
+                therapistName: slotTherapist,
+                completed: false,
+            };
+        });
+        if (deptSet.size > 0) {
+            targetDepartment = Array.from(deptSet).join(", ");
+        }
+        if (therapistSet.size > 0) {
+            assigned = {
+                id: String(matchedChildSchedule?.therapist_id || "prescribed-routine"),
+                name: Array.from(therapistSet).join(", "),
+            };
+        }
+        if (prescribedSessionSchedule[0]?.date) {
+            input.appointmentDate = prescribedSessionSchedule[0].date;
+        }
+        if (prescribedSessionSchedule[0]?.time) {
+            input.appointmentTime = prescribedSessionSchedule[0].time;
+        }
+        input.session_frequency = `${prescribedSessionSchedule.length} Sessions / Week`;
     }
-    catch (assignErr) {
-        console.warn(`[saveMsg91Appointment] Error in allocateTherapistForBooking for ${targetDepartment}:`, assignErr.message);
+    else {
+        // Cross-Service Therapist Conflict Check (Global Busy Check)
+        try {
+            assigned = await allocateTherapistForBooking(targetDepartment, input.appointmentDate, input.appointmentTime);
+        }
+        catch (assignErr) {
+            console.warn(`[saveMsg91Appointment] Error in allocateTherapistForBooking for ${targetDepartment}:`, assignErr.message);
+        }
     }
     if (!assigned) {
         assigned = { id: "roster-counselling-1", name: "Ms Tanu Rajput" };
@@ -714,26 +865,49 @@ export async function saveMsg91Appointment(payload) {
     input.therapistId = assigned.id;
     input.therapistName = assigned.name;
     // ── Fee Calculation ──────────────────────────────────────────────────────
-    const { amount, totalSessions, feeCharged } = calculateAppointmentFee({
+    const calc = calculateAppointmentFee({
         isNew: isFirstSession,
         appointmentType: input.appointmentType || "in-person",
         department: targetDepartment,
         session_frequency: input.session_frequency,
     });
+    const totalSessions = prescribedSessionSchedule.length > 0 ? prescribedSessionSchedule.length : calc.totalSessions;
+    const customChildFee = Number(matchedChildSchedule?.session_fee ?? matchedChildSchedule?.sessionFee ?? 0);
+    const amount = customChildFee > 0
+        ? customChildFee * totalSessions
+        : prescribedSessionSchedule.length > 0 && calc.totalSessions === 1
+            ? calc.amount * prescribedSessionSchedule.length
+            : calc.amount;
+    const feeCharged = amount;
     input.feeCharged = feeCharged;
     input.totalSessions = totalSessions;
     console.log(`[Fee Calculation] isNew=${isFirstSession} dept=${targetDepartment} type=${input.appointmentType} freq=${input.session_frequency} => ₹${amount} (${totalSessions} session(s))`);
-    input.bookingStatus = "confirmed";
+    const rawPayStatus = String(input.paymentStatus || "").toLowerCase().trim();
+    const isPaidBooking = rawPayStatus === "paid" || rawPayStatus === "completed" || rawPayStatus === "captured";
+    const initialBookingStatus = isPaidBooking ? "confirmed" : "pending_payment";
+    input.bookingStatus = initialBookingStatus;
     const bookingId = input.bookingId || generatedBookingId(input);
     const now = new Date().toISOString();
-    // ── Session Schedule Generation (for 1, 2, 3 days bookings) ───────────────
-    const { schedule: sessionSchedule, scheduleText: sessionScheduleText } = generateSessionSchedule(input.appointmentDate, input.appointmentTime, totalSessions);
+    // ── Session Schedule Generation (for 1, 2, 3+ days bookings) ──────────────
+    let sessionSchedule;
+    let sessionScheduleText;
+    if (prescribedSessionSchedule.length > 0) {
+        sessionSchedule = prescribedSessionSchedule;
+        sessionScheduleText = prescribedSessionSchedule
+            .map((s) => `${s.day} ${s.time}${s.department ? ` (${s.department})` : ""}${s.therapistName ? ` - ${s.therapistName}` : ""}`)
+            .join(" | ");
+    }
+    else {
+        const generated = generateSessionSchedule(input.appointmentDate, input.appointmentTime, totalSessions);
+        sessionSchedule = generated.schedule;
+        sessionScheduleText = generated.scheduleText;
+    }
     input.sessionSchedule = sessionSchedule;
     input.sessionScheduleText = sessionScheduleText;
     const document = {
         ...input,
         bookingId,
-        bookingStatus: "confirmed",
+        bookingStatus: initialBookingStatus,
         amount,
         totalSessions,
         feeCharged,

@@ -807,14 +807,63 @@ async function webhookHandler(req, res) {
                     updatedAt: new Date().toISOString(),
                 };
                 if (isMongoConnected()) {
+                    const bookingIdFromNotes = entity?.notes?.bookingId ||
+                        payload?.payment_link?.entity?.notes?.bookingId ||
+                        payload?.payment?.entity?.notes?.bookingId ||
+                        "";
                     const query = {
                         $or: [
-                            ...(paymentLinkId ? [{ razorpayPaymentLinkId: paymentLinkId }] : []),
+                            ...(paymentLinkId ? [{ razorpayPaymentLinkId: paymentLinkId }, { paymentLinkId }] : []),
                             ...(paymentId ? [{ razorpayPaymentId: paymentId }] : []),
+                            ...(bookingIdFromNotes ? [{ bookingId: bookingIdFromNotes }] : []),
                         ],
                     };
                     await getMongoDb().collection("orders").updateMany(query, { $set: patch });
                     await getMongoDb().collection("donations").updateMany(query, { $set: patch });
+                    if (query.$or.length > 0) {
+                        const apptPatch = {
+                            paymentStatus: "paid",
+                            status: "confirmed",
+                            bookingStatus: "confirmed",
+                            razorpayPaymentId: paymentId,
+                            razorpayPaymentLinkId: paymentLinkId,
+                            paidAt: new Date().toISOString(),
+                            updatedAt: new Date().toISOString(),
+                        };
+                        await Promise.all([
+                            getMongoDb().collection("webhookmessages").updateMany(query, { $set: apptPatch }),
+                            getMongoDb().collection("appointments").updateMany(query, { $set: apptPatch }),
+                            getMongoDb().collection("routineBookings").updateMany(query, { $set: apptPatch }),
+                        ]);
+                    }
+                    // Deduct walletUsed if this payment link had a Child Wallet adjustment
+                    const walletUsedFromNotes = Number(entity?.notes?.walletUsed ||
+                        payload?.payment_link?.entity?.notes?.walletUsed ||
+                        payload?.payment?.entity?.notes?.walletUsed ||
+                        0);
+                    const phoneFromNotes = String(entity?.notes?.phone ||
+                        payload?.payment_link?.entity?.notes?.phone ||
+                        entity?.contact ||
+                        "")
+                        .replace(/\D/g, "")
+                        .slice(-10);
+                    if (walletUsedFromNotes > 0 && phoneFromNotes.length === 10) {
+                        const nowIso = new Date().toISOString();
+                        await getMongoDb().collection("childwallets").updateOne({ phone: phoneFromNotes, balance: { $gte: walletUsedFromNotes } }, {
+                            $inc: { balance: -walletUsedFromNotes },
+                            $set: { updatedAt: nowIso },
+                            $push: {
+                                transactions: {
+                                    id: `WLT-DB-${Date.now()}`,
+                                    type: "debit",
+                                    amount: walletUsedFromNotes,
+                                    reason: `Adjusted in booking (${bookingIdFromNotes || paymentLinkId})`,
+                                    bookingId: bookingIdFromNotes || "",
+                                    createdAt: nowIso,
+                                },
+                            },
+                        });
+                    }
                     const record = (await getMongoDb().collection("orders").findOne(query)) ||
                         (await getMongoDb().collection("donations").findOne(query));
                     if (record) {

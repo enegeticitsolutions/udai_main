@@ -849,18 +849,63 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
     if (Array.isArray(sessionSchedule)) updateData.sessionSchedule = sessionSchedule;
     updateData.updatedAt = new Date();
 
+    const existingBefore = await db.collection("webhookmessages").findOne(filter);
     const result = await db.collection("webhookmessages").findOneAndUpdate(filter, { $set: updateData }, { returnDocument: "after" });
 
     // Also sync to appointments and chatbotsubmissions
     const doc = result.value || result;
     if (doc && doc.phone) {
       const cleanPhone = String(doc.phone).replace(/[^\d]/g, "");
+      const last10 = cleanPhone.slice(-10);
       const phoneQueries = [doc.phone, cleanPhone];
       if (cleanPhone.length === 10) phoneQueries.push(`91${cleanPhone}`, `+91${cleanPhone}`);
 
+      // Auto-credit Child Wallet when a PAID booking is cancelled
+      const isNowCancelled = String(status || bookingStatus || "").toLowerCase() === "cancelled";
+      const wasPaid = ["paid", "completed", "captured"].includes(
+        String(existingBefore?.paymentStatus || doc?.paymentStatus || "").toLowerCase()
+      );
+      const creditAmount = Number(doc.feeCharged ?? doc.amount ?? existingBefore?.feeCharged ?? existingBefore?.amount ?? 0);
+      if (isNowCancelled && wasPaid && !existingBefore?.walletCredited && creditAmount > 0 && last10.length === 10) {
+        const nowIso = new Date().toISOString();
+        await db.collection("childwallets").updateOne(
+          { phone: last10 },
+          {
+            $inc: { balance: creditAmount },
+            $set: {
+              phone: last10,
+              childName: doc.childName || existingBefore?.childName || "Child",
+              ...(doc.razorpayPaymentId || existingBefore?.razorpayPaymentId
+                ? { lastPaymentId: doc.razorpayPaymentId || existingBefore?.razorpayPaymentId }
+                : {}),
+              ...(doc.bookingId ? { lastBookingId: doc.bookingId } : {}),
+              updatedAt: nowIso,
+            },
+            $setOnInsert: { createdAt: nowIso },
+            $push: {
+              transactions: {
+                id: `WLT-CR-${Date.now()}`,
+                type: "credit",
+                amount: creditAmount,
+                reason: `Cancelled paid booking (${doc.bookingId || doc._id})`,
+                bookingId: doc.bookingId || String(doc._id),
+                paymentId: doc.razorpayPaymentId || existingBefore?.razorpayPaymentId || "",
+                createdAt: nowIso,
+              },
+            },
+          },
+          { upsert: true }
+        );
+        await db.collection("webhookmessages").updateOne(filter, { $set: { walletCredited: true } });
+        doc.walletCredited = true;
+      }
+
       try {
+        const apptFilter = doc.bookingId
+          ? { bookingId: doc.bookingId }
+          : { phoneNumber: { $in: phoneQueries } };
         await db.collection("appointments").updateMany(
-          { phoneNumber: { $in: phoneQueries } },
+          apptFilter,
           {
             $set: {
               ...(paymentStatus ? { paymentStatus } : {}),
@@ -897,6 +942,143 @@ adminRouter.delete("/webhook/messages/:id", async (req, res, next) => {
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { id };
     await db.collection("webhookmessages").deleteOne(filter);
     res.json({ success: true, message: "Record deleted successfully" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Child Wallet / Credit Endpoints ────────────────────────────────────────
+adminRouter.get("/wallets", async (_req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.json({ success: true, data: [] });
+    const db = getMongoDb();
+    const docs = await db.collection("childwallets").find({}).sort({ updatedAt: -1 }).toArray();
+    res.json({ success: true, data: docs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.post("/wallets/credit", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
+    const { phone, childName, amount, reason } = req.body || {};
+    const last10 = String(phone || "").replace(/\D/g, "").slice(-10);
+    const numAmount = Number(amount);
+    if (last10.length !== 10 || !numAmount || numAmount <= 0) {
+      return res.status(400).json({ success: false, message: "Valid 10-digit phone and positive amount required" });
+    }
+    const db = getMongoDb();
+    const nowIso = new Date().toISOString();
+    const result = await db.collection("childwallets").findOneAndUpdate(
+      { phone: last10 },
+      {
+        $inc: { balance: numAmount },
+        $set: {
+          phone: last10,
+          ...(childName ? { childName } : {}),
+          updatedAt: nowIso,
+        },
+        $setOnInsert: { createdAt: nowIso },
+        $push: {
+          transactions: {
+            id: `WLT-CR-${Date.now()}`,
+            type: "credit",
+            amount: numAmount,
+            reason: reason || "Admin manual credit",
+            createdAt: nowIso,
+          },
+        },
+      },
+      { upsert: true, returnDocument: "after" }
+    );
+    res.json({ success: true, data: result.value || result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.post("/wallets/refund", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
+    const { phone, amount, mode = "manual", reason } = req.body || {};
+    const last10 = String(phone || "").replace(/\D/g, "").slice(-10);
+    const db = getMongoDb();
+    const wallet = await db.collection("childwallets").findOne({ phone: last10 });
+    if (!wallet || Number(wallet.balance || 0) <= 0) {
+      return res.status(400).json({ success: false, message: "No wallet balance available to refund" });
+    }
+
+    const refundAmount = Math.min(Number(amount || wallet.balance), Number(wallet.balance));
+    if (!refundAmount || refundAmount <= 0) {
+      return res.status(400).json({ success: false, message: "Refund amount must be greater than 0" });
+    }
+
+    let razorpayRefundId = "";
+    if (mode === "razorpay") {
+      const paymentId = wallet.lastPaymentId;
+      const keyId = process.env.RAZORPAY_KEY_ID;
+      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+      if (!paymentId) {
+        return res.status(400).json({ success: false, message: "No Razorpay payment ID linked to this wallet. Use Manual Refund instead." });
+      }
+      if (!keyId || !keySecret) {
+        return res.status(400).json({ success: false, message: "Razorpay credentials not configured on admin backend." });
+      }
+      const auth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+      const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/refund`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          amount: Math.round(refundAmount * 100),
+          notes: { reason: reason || "Admin wallet refund", phone: last10 },
+        }),
+      });
+      const rzpData = await rzpRes.json().catch(() => ({}));
+      if (!rzpRes.ok) {
+        return res.status(400).json({
+          success: false,
+          message: rzpData?.error?.description || "Razorpay refund failed",
+        });
+      }
+      razorpayRefundId = rzpData.id || "";
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = await db.collection("childwallets").findOneAndUpdate(
+      { phone: last10 },
+      {
+        $inc: { balance: -refundAmount },
+        $set: { updatedAt: nowIso },
+        $push: {
+          transactions: {
+            id: razorpayRefundId || `WLT-RF-${Date.now()}`,
+            type: "refund",
+            amount: refundAmount,
+            mode,
+            reason: reason || (mode === "razorpay" ? "Razorpay Refund" : "Manual Refund (Cash/UPI)"),
+            refundId: razorpayRefundId,
+            createdAt: nowIso,
+          },
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (wallet.lastBookingId) {
+      await db.collection("webhookmessages").updateMany(
+        { bookingId: wallet.lastBookingId },
+        { $set: { paymentStatus: "refunded", updatedAt: new Date() } }
+      );
+    }
+
+    res.json({ success: true, data: updated.value || updated, refundId: razorpayRefundId });
   } catch (error) {
     next(error);
   }
@@ -1069,13 +1251,27 @@ adminRouter.post("/availability/holidays", async (req, res, next) => {
   try {
     await connectMongoDb();
     if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
-    const { date, title, reason } = req.body || {};
-    if (!date || !title) return res.status(400).json({ success: false, message: "date and title are required" });
+    const { date, title, reason, type, isActive } = req.body || {};
+    if (!date || (!title && !reason)) return res.status(400).json({ success: false, message: "date and title/reason are required" });
     const db = getMongoDb();
     const now = new Date();
+    const allowedTypes = new Set(["public_holiday", "clinic_leave", "emergency_leave"]);
+    const cleanType = allowedTypes.has(String(type)) ? String(type) : "public_holiday";
+    const cleanTitle = String(title || reason).trim();
+    const cleanReason = String(reason || title).trim();
     await db.collection("clinicholidays").updateOne(
       { date: String(date).trim() },
-      { $set: { date: String(date).trim(), title: String(title).trim(), reason: String(reason || title).trim(), updatedAt: now }, $setOnInsert: { createdAt: now } },
+      {
+        $set: {
+          date: String(date).trim(),
+          type: cleanType,
+          title: cleanTitle,
+          reason: cleanReason,
+          isActive: isActive !== false,
+          updatedAt: now,
+        },
+        $setOnInsert: { createdAt: now },
+      },
       { upsert: true }
     );
     const docs = await db.collection("clinicholidays").find({}).sort({ date: 1 }).toArray();

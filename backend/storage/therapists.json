@@ -1,15 +1,5 @@
 [
   {
-    "id": "THE-1793775457624",
-    "createdAt": "2026-11-04T06:57:37.624Z",
-    "name": "shubham",
-    "department": "Physical Therapiest",
-    "role": "Physical Therapiest",
-    "experience": "8",
-    "image": "/uploads/image-1793775457604-192201440.jpeg",
-    "active": true
-  },
-  {
     "id": "THE-1788767336404",
     "createdAt": "2026-09-07T07:48:56.404Z",
     "name": "Nikki Bhati",
@@ -17,7 +7,22 @@
     "role": "Occupational Therapist",
     "experience": "4+ years",
     "image": "/uploads/image-1788767336223-970852187.jpeg",
-    "active": true
+    "active": true,
+    "saturdayRule": "ALL",
+    "shiftWindow": "Mon-Fri: 10:00 - 17:00 | Sat: 10:00 - 15:00",
+    "updatedAt": "2026-12-23T06:52:03.646Z",
+    "workingDays": [
+      "Monday",
+      "Tuesday",
+      "Wednesday",
+      "Thursday",
+      "Friday",
+      "Saturday"
+    ],
+    "workingHours": {
+      "start": "10:00",
+      "end": "17:00"
+    }
   },
   {
     "id": "THE-1788012012714",
