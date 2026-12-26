@@ -6,7 +6,7 @@ const ERROR_IMG_SRC =
 
 const FALLBACK_IMAGES = [
   '/images/bag.png',
-  '/images/item1.png',
+  '/images/item1.jpg',
   '/images/candle.png',
   '/images/item2.png',
   '/images/foot.png',

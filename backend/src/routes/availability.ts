@@ -2,7 +2,12 @@ import { Router, type Request, type Response } from "express";
 import { AvailabilityModel } from "../models/Availability.js";
 import { getAllClinicTimings, DEFAULT_CLINIC_TIMINGS, CLINIC_DEFAULT_KEY, normalizeTimingKey } from "../models/ClinicTiming.js";
 import { getAllClinicHolidays } from "../models/ClinicHoliday.js";
-import { sendAppointmentCancelledTemplate, sendAppointmentRescheduledTemplate } from "../whatsapp/index.js";
+import {
+  sendAppointmentCancelledTemplate,
+  sendAppointmentRescheduledTemplate,
+  sendAppointmentReminderTemplate,
+  sendPaymentPendingReminderTemplate,
+} from "../whatsapp/index.js";
 import { connectMongoDb, getMongoDb, isMongoConnected } from "../lib/mongodb.js";
 import mongoose from "mongoose";
 
@@ -659,6 +664,91 @@ availabilityRouter.post("/bulk-cancel-notify", async (req: Request, res: Respons
   } catch (error: any) {
     console.error("[BulkCancelNotify] Error:", error);
     res.status(500).json({ success: false, message: error.message || "Failed bulk action & notify" });
+  }
+});
+
+/**
+ * POST /api/availability/notify-booking-status
+ * Sends WhatsApp template notification when an admin cancels or reschedules a booking.
+ */
+availabilityRouter.post("/notify-booking-status", async (req: Request, res: Response) => {
+  try {
+    const {
+      type,
+      phone,
+      parentName,
+      childName,
+      department,
+      dateTime,
+      reasonOrTherapist,
+      amount,
+      bookingId,
+    } = req.body || {};
+
+    if (!phone || String(phone).replace(/\D/g, "").length < 10) {
+      res.status(400).json({ success: false, message: "Valid phone is required" });
+      return;
+    }
+
+    if (type === "cancelled") {
+      const result = await sendAppointmentCancelledTemplate({
+        to: String(phone),
+        body1: String(parentName || "Parent"),
+        body2: String(childName || "Child"),
+        body3: String(department || "Therapy"),
+        body4: String(dateTime || "Scheduled Slot"),
+        body5: String(reasonOrTherapist || "Cancelled by clinic admin"),
+        bookingId: String(bookingId || `CANCEL-${Date.now()}`),
+      });
+      res.status(200).json({ success: result.success, data: result });
+      return;
+    }
+
+    if (type === "rescheduled") {
+      const result = await sendAppointmentRescheduledTemplate({
+        to: String(phone),
+        body1: String(parentName || "Parent"),
+        body2: String(childName || "Child"),
+        body3: String(department || "Therapy"),
+        body4: String(dateTime || "Updated Slot"),
+        body5: String(reasonOrTherapist || "Assigned Therapist"),
+        rescheduleKey: String(bookingId || `RESCH-${Date.now()}`),
+      });
+      res.status(200).json({ success: result.success, data: result });
+      return;
+    }
+
+    if (type === "appointment_reminder") {
+      const result = await sendAppointmentReminderTemplate({
+        to: String(phone),
+        body1: String(parentName || "Parent"),
+        body2: String(childName || "Child"),
+        body3: String(department || "Therapy"),
+        body4: String(dateTime || "Scheduled Slot"),
+        reminderKey: String(bookingId || `REM-${Date.now()}`),
+      });
+      res.status(200).json({ success: result.success, data: result });
+      return;
+    }
+
+    if (type === "payment_reminder") {
+      const result = await sendPaymentPendingReminderTemplate({
+        to: String(phone),
+        body1: String(parentName || "Parent"),
+        body2: String(childName || "Child"),
+        body3: String(department || "Therapy"),
+        body4: String(dateTime || "Scheduled Slot"),
+        body5: String(amount || "₹800"),
+        bookingId: String(bookingId || `PAYREM-${Date.now()}`),
+      });
+      res.status(200).json({ success: result.success, data: result });
+      return;
+    }
+
+    res.status(400).json({ success: false, message: "Invalid notification type" });
+  } catch (error: any) {
+    console.error("[NotifyBookingStatus] Error:", error?.message || error);
+    res.status(500).json({ success: false, message: error?.message || "Notification failed" });
   }
 });
 

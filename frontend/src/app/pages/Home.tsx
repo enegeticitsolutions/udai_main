@@ -15,7 +15,7 @@ export function Home() {
       title: "Healthcare Services",
       description: "Providing essential medical care and rehabilitation services to underserved communities.",
       icon: Heart,
-      image: "/images/healthcare.png",
+      image: "/images/healthcare.jpg",
     },
     {
       title: "Education & Skills",

@@ -64,37 +64,37 @@ export function About() {
     {
       name: "Dr. Kanchan Sharma",
       role: "Psychologist | Vice Chairman",
-      image: "/images/kanchan.png",
+      image: "/images/kanchan.jpg",
     },
     {
       name: "Smt. Savita Sharma",
       role: "Microbiologist | Secretary",
-      image: "/images/savita.png",
+      image: "/images/savita.jpg",
     },
     {
       name: "Sh. Praveen Kumar",
       role: "Civil Engineer | Treasurer",
-      image: "/images/praveen.png",
+      image: "/images/praveen.jpg",
     },
     {
       name: "Sh. Surjeet Singh Duggal",
       role: "Business | Executive Member",
-      image: "/images/surjeet.png",
+      image: "/images/surjeet.jpg",
     },
     {
       name: "Smt. Kajal Chanana",
       role: "Business | Executive Member",
-      image: "/images/kajal.png",
+      image: "/images/kajal.jpg",
     },
     {
       name: "Smt. Diksha Bharti",
       role: "Consultant | Executive Member",
-      image: "/images/diksha.png",
+      image: "/images/diksha.jpg",
     },
     {
       name: "Sh. Harish Kumar Chandna",
       role: "Rtd. Govt Servant | Executive Member",
-      image: "/images/harish.png",
+      image: "/images/harish.jpg",
     },
   ];
 

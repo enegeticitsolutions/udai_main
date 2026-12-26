@@ -19,7 +19,7 @@ const FALLBACK_THERAPISTS: Therapist[] = [
     name: "Ms. Nikki",
     role: "Occupational Therapist (OT)",
     department: "OT",
-    image: "/images/kanchan.png",
+    image: "/images/kanchan.jpg",
     active: true,
   },
   {
@@ -51,7 +51,7 @@ const FALLBACK_THERAPISTS: Therapist[] = [
     name: "Ms. Ranjana",
     role: "Special Educator",
     department: "Special Education",
-    image: "/images/savita.png",
+    image: "/images/savita.jpg",
     active: true,
   },
   {
@@ -67,7 +67,7 @@ const FALLBACK_THERAPISTS: Therapist[] = [
     name: "Mr. Atal",
     role: "Speech Therapist",
     department: "Speech Therapy",
-    image: "/images/harish.png",
+    image: "/images/harish.jpg",
     active: true,
   },
   {

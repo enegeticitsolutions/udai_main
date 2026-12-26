@@ -2,6 +2,7 @@ import { createApp } from "./app.js";
 import { config } from "./config.js";
 import { ensureStorageDir } from "./lib/fileStore.js";
 import { closeMongoDb, connectMongoDb } from "./lib/mongodb.js";
+import { startAppointmentReminderScheduler } from "./services/reminderScheduler.js";
 
 async function bootstrap() {
   // Print startup diagnostics for production debugging
@@ -29,6 +30,7 @@ async function bootstrap() {
 
   app.listen(config.port, () => {
     console.log(`🚀 UDAI backend listening on http://localhost:${config.port}`);
+    startAppointmentReminderScheduler();
   });
 }
 

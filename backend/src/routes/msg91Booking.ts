@@ -534,8 +534,14 @@ const handleSlots = async (req: any, res: any, next: any) => {
     let availableSlotsList = slots.filter((s: any) => s.isAvailable !== false);
 
     if (isToday) {
-      const nowIST = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-      const currentTotalMins = nowIST.getHours() * 60 + nowIST.getMinutes();
+      const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: "Asia/Kolkata",
+      }).format(new Date());
+      const [istH, istM] = istTimeParts.split(":").map(Number);
+      const currentTotalMins = (Number.isFinite(istH) ? istH : 0) * 60 + (Number.isFinite(istM) ? istM : 0);
 
       availableSlotsList = availableSlotsList.filter((s: any) => {
         const slotTimeStr = String(s.time || s.label || "").trim();

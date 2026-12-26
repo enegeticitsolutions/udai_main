@@ -80,20 +80,42 @@ const FEE_OFFLINE = 800; // ₹800 – pay at clinic (new or returning, non-coun
 const FEE_COUNSELLING_SINGLE = 1500; // ₹1500 – returning, counselling single session (1 day)
 const FEE_COUNSELLING_2DAYS = 3000; // ₹3000 – returning, counselling 2-day package (2 days / week)
 const FEE_COUNSELLING_3DAYS = 4500; // ₹4500 – returning, counselling 3-day package (3 days / week)
-/**
- * Pure function that returns the appointment fee, totalSessions, and feeCharged
- * based on patient type, appointment mode, department, and session frequency.
- *
- * Pricing rules:
- *  - New patient  → Online: ₹600 | Offline: ₹800
- *  - Returning + Child and Parental Counselling (or legacy Counselling):
- *      "3 Days" / "4500"  → ₹4500, 3 sessions
- *      "2 Days" / "3000"  → ₹3000, 2 sessions
- *      Single / anything else → ₹1500, 1 session
- *  - Returning + any other service → Online: ₹600 | Offline: ₹800
- */
+export const DEFAULT_CLINIC_FEE_SETTINGS = {
+    newOnlineFee: FEE_ONLINE,
+    newOfflineFee: FEE_OFFLINE,
+    returningOnlineFee: FEE_ONLINE,
+    returningOfflineFee: FEE_OFFLINE,
+    counsellingFee: FEE_COUNSELLING_SINGLE,
+    defaultRoutinePerSessionFee: FEE_COUNSELLING_SINGLE,
+    allowOnlinePayment: true,
+    allowOfflinePayment: true,
+};
+export async function getClinicFeeSettings(dbArg) {
+    try {
+        const db = dbArg || (isMongoConnected() ? getMongoDb() : mongoose.connection.db);
+        if (!db)
+            return { ...DEFAULT_CLINIC_FEE_SETTINGS };
+        const doc = await db.collection("clinic_fee_settings").findOne({ key: "global" });
+        if (!doc)
+            return { ...DEFAULT_CLINIC_FEE_SETTINGS };
+        return {
+            newOnlineFee: Number(doc.newOnlineFee) > 0 ? Number(doc.newOnlineFee) : DEFAULT_CLINIC_FEE_SETTINGS.newOnlineFee,
+            newOfflineFee: Number(doc.newOfflineFee) > 0 ? Number(doc.newOfflineFee) : DEFAULT_CLINIC_FEE_SETTINGS.newOfflineFee,
+            returningOnlineFee: Number(doc.returningOnlineFee) > 0 ? Number(doc.returningOnlineFee) : DEFAULT_CLINIC_FEE_SETTINGS.returningOnlineFee,
+            returningOfflineFee: Number(doc.returningOfflineFee) > 0 ? Number(doc.returningOfflineFee) : DEFAULT_CLINIC_FEE_SETTINGS.returningOfflineFee,
+            counsellingFee: Number(doc.counsellingFee) > 0 ? Number(doc.counsellingFee) : DEFAULT_CLINIC_FEE_SETTINGS.counsellingFee,
+            defaultRoutinePerSessionFee: Number(doc.defaultRoutinePerSessionFee) > 0 ? Number(doc.defaultRoutinePerSessionFee) : DEFAULT_CLINIC_FEE_SETTINGS.defaultRoutinePerSessionFee,
+            allowOnlinePayment: doc.allowOnlinePayment !== false,
+            allowOfflinePayment: doc.allowOfflinePayment !== false,
+        };
+    }
+    catch {
+        return { ...DEFAULT_CLINIC_FEE_SETTINGS };
+    }
+}
 export function calculateAppointmentFee(params) {
-    const { isNew, appointmentType, department, session_frequency = "" } = params;
+    const { isNew, appointmentType, department, session_frequency = "", settings } = params;
+    const cfg = { ...DEFAULT_CLINIC_FEE_SETTINGS, ...(settings || {}) };
     const isOnline = ["online", "video", "virtual"].includes(appointmentType.toLowerCase().trim());
     const deptLower = department.toLowerCase().replace(/[_ ]+/g, "-");
     const isCounselling = deptLower.includes("counsel") ||
@@ -123,16 +145,16 @@ export function calculateAppointmentFee(params) {
     }
     // New patient — fee depends on consultation mode (unless multi-session explicitly chosen)
     if (isNew && parsedSessions <= 1) {
-        const amount = isOnline ? FEE_ONLINE : FEE_OFFLINE;
+        const amount = isOnline ? cfg.newOnlineFee : cfg.newOfflineFee;
         return { amount, totalSessions: 1, feeCharged: amount };
     }
-    // Child and Parental Counselling — ₹1500 per session
+    // Child and Parental Counselling
     if (isCounselling) {
-        const total = parsedSessions * FEE_COUNSELLING_SINGLE;
+        const total = parsedSessions * cfg.counsellingFee;
         return { amount: total, totalSessions: parsedSessions, feeCharged: total };
     }
-    // Other services — ₹600 online / ₹800 offline per session
-    const perSessionFee = isOnline ? FEE_ONLINE : FEE_OFFLINE;
+    // Other services — online / offline per session
+    const perSessionFee = isOnline ? cfg.returningOnlineFee : cfg.returningOfflineFee;
     const total = parsedSessions * perSessionFee;
     return { amount: total, totalSessions: parsedSessions, feeCharged: total };
 }
@@ -865,11 +887,13 @@ export async function saveMsg91Appointment(payload) {
     input.therapistId = assigned.id;
     input.therapistName = assigned.name;
     // ── Fee Calculation ──────────────────────────────────────────────────────
+    const feeSettings = await getClinicFeeSettings(db);
     const calc = calculateAppointmentFee({
         isNew: isFirstSession,
         appointmentType: input.appointmentType || "in-person",
         department: targetDepartment,
         session_frequency: input.session_frequency,
+        settings: feeSettings,
     });
     const totalSessions = prescribedSessionSchedule.length > 0 ? prescribedSessionSchedule.length : calc.totalSessions;
     const customChildFee = Number(matchedChildSchedule?.session_fee ?? matchedChildSchedule?.sessionFee ?? 0);

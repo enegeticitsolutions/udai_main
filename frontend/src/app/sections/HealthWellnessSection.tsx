@@ -82,7 +82,7 @@ export function HealthWellnessSection() {
               <div className="grid grid-cols-2 gap-2.5 sm:gap-4">
                 <div className="overflow-hidden rounded-[1.15rem] bg-white border border-[#f1e7dd] shadow-[0_12px_24px_rgba(40,28,19,0.1)] transition-transform duration-300 hover:-translate-y-1 p-1">
                   <ImageWithFallback
-                    src="/images/item1.png"
+                    src="/images/item1.jpg"
                     alt="Sports & Recreation - Photo 1"
                     className="h-[140px] w-full object-contain bg-white rounded-lg sm:h-[220px] md:h-[240px]"
                   />
@@ -102,7 +102,7 @@ export function HealthWellnessSection() {
               <div className="grid grid-cols-2 gap-2.5 sm:gap-4">
                 <div className="overflow-hidden rounded-[1.15rem] bg-white border border-[#f1e7dd] shadow-[0_12px_24px_rgba(40,28,19,0.1)] transition-transform duration-300 hover:-translate-y-1 p-1">
                   <ImageWithFallback
-                    src="/images/healthcare.png"
+                    src="/images/healthcare.jpg"
                     alt="Medical Camps - Dental & Health Checkup Selfie"
                     className="h-[140px] w-full object-contain bg-white rounded-lg sm:h-[220px] md:h-[240px]"
                   />

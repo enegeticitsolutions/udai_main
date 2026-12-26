@@ -21,7 +21,7 @@ export function Programs() {
       title: "Community Development",
       description:
         "We work closely with communities to create sustainable growth, social inclusion, and equal opportunities for all. Our initiatives aim to strengthen communities by addressing their real needs and challenges.",
-      image: "/images/community-outreach-1.png",
+      image: "/images/community-outreach-1-opt.jpg",
       services: [
         "Community awareness and engagement programs",
         "Support for underprivileged and marginalized groups",
@@ -76,7 +76,7 @@ export function Programs() {
       title: "Healthcare & Rehabilitation",
       description:
         "We are committed to improving the physical, mental, and emotional well-being of individuals through holistic healthcare and rehabilitation services. Our programs focus on enabling individuals with special needs and health challenges to lead independent and dignified lives.",
-      image: "/images/healthcare.png",
+      image: "/images/healthcare.jpg",
       services: [
         "Personalized therapy programs (physical, occupational, behavioral)",
         "Mental health support and counseling",

@@ -142,7 +142,7 @@ export const PROJECTS_DATA: ProjectDetailData[] = [
       "/images/therapy1.png",
       "/images/therapy2.png",
       "/images/therapy3.png",
-      "/images/therapy4.png",
+      "/images/therapy4.jpg",
       "/images/therapy5.png",
       "/images/therapy6.png"
     ]

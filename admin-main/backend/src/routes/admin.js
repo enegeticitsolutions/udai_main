@@ -831,7 +831,20 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
       paymentMode,
       transactionId,
       sessionSchedule,
+      statusNote,
     } = req.body;
+
+    const existingBefore = await db.collection("webhookmessages").findOne(filter);
+    const prevStatus = String(existingBefore?.status || "").toLowerCase();
+    const nextStatus = status !== undefined ? String(status).toLowerCase() : prevStatus;
+
+    // Backend Guard: Prevent marking/modifying session checklist when booking is cancelled
+    if (prevStatus === "cancelled" && nextStatus === "cancelled" && Array.isArray(sessionSchedule)) {
+      return res.status(400).json({
+        success: false,
+        message: "Cannot update session checklist on a cancelled booking. Revert booking status first.",
+      });
+    }
 
     const updateData = {};
     if (status !== undefined) updateData.status = status;
@@ -849,8 +862,17 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
     if (Array.isArray(sessionSchedule)) updateData.sessionSchedule = sessionSchedule;
     updateData.updatedAt = new Date();
 
-    const existingBefore = await db.collection("webhookmessages").findOne(filter);
-    const result = await db.collection("webhookmessages").findOneAndUpdate(filter, { $set: updateData }, { returnDocument: "after" });
+    const updateOp = { $set: updateData };
+    if (status !== undefined || paymentStatus !== undefined || statusNote) {
+      const logEntry = {
+        action: status !== undefined ? `Status: ${prevStatus || "confirmed"} -> ${status}` : `Payment: ${paymentStatus}`,
+        note: String(statusNote || "").trim(),
+        at: new Date().toISOString(),
+      };
+      updateOp.$push = { auditLog: logEntry };
+    }
+
+    const result = await db.collection("webhookmessages").findOneAndUpdate(filter, updateOp, { returnDocument: "after" });
 
     // Also sync to appointments and chatbotsubmissions
     const doc = result.value || result;
@@ -923,9 +945,135 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
       } catch (aptErr) {
         console.warn("admin.js appointments sync error:", aptErr.message);
       }
+
+      // Send WhatsApp template notification on Cancel or Reschedule
+      const isCancelNow = String(status || bookingStatus || "").toLowerCase() === "cancelled";
+      const wasAlreadyCancelled = String(existingBefore?.status || "").toLowerCase() === "cancelled";
+      const isRescheduleNow =
+        String(status || bookingStatus || "").toLowerCase() === "rescheduled" ||
+        (Array.isArray(sessionSchedule) && sessionSchedule.some((s) => s?.rescheduled));
+
+      if ((isCancelNow && !wasAlreadyCancelled) || isRescheduleNow) {
+        const notifyUrls = [
+          process.env.MAIN_BACKEND_URL,
+          "http://127.0.0.1:4000",
+          "https://api.udairehab.org",
+        ].filter(Boolean);
+
+        let slotLabel = `${doc.appointmentDate || ""} ${doc.appointmentTime || ""}`.trim() || "Scheduled Slot";
+        let therapistOrReason = isCancelNow
+          ? "Cancelled by clinic admin"
+          : doc.assignedTherapist || "Assigned Therapist";
+
+        if (isRescheduleNow && Array.isArray(sessionSchedule)) {
+          const changedSlot = sessionSchedule.find((s) => s?.rescheduled) || sessionSchedule[0];
+          if (changedSlot) {
+            slotLabel = `${changedSlot.date || ""} ${changedSlot.time || ""}`.trim() || slotLabel;
+            therapistOrReason = changedSlot.therapistName || therapistOrReason;
+          }
+        }
+
+        const waPayload = {
+          type: isCancelNow ? "cancelled" : "rescheduled",
+          phone: last10.length === 10 ? `91${last10}` : doc.phone,
+          parentName: doc.parentName || "Parent",
+          childName: doc.childName || "Child",
+          department: doc.department || doc.service || "Therapy",
+          dateTime: slotLabel,
+          reasonOrTherapist: therapistOrReason,
+          bookingId: `${doc.bookingId || doc._id}-${Date.now()}`,
+        };
+
+        (async () => {
+          for (const base of notifyUrls) {
+            try {
+              const r = await fetch(`${base.replace(/\/$/, "")}/api/availability/notify-booking-status`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(waPayload),
+              });
+              if (r.ok) break;
+            } catch {
+              // try next URL
+            }
+          }
+        })();
+      }
     }
 
     res.json({ success: true, data: doc });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── 1-Click WhatsApp Reminder Endpoint (Session / Payment Pending) ─────────
+adminRouter.post("/webhook/messages/:id/send-reminder", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) {
+      return res.status(500).json({ success: false, message: "Database not connected" });
+    }
+    const db = getMongoDb();
+    const id = req.params.id;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { id };
+    const doc = await db.collection("webhookmessages").findOne(filter);
+    if (!doc) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const rawPhone = doc.phone || doc.rawData?.customerNumber || "";
+    const last10 = String(rawPhone).replace(/\D/g, "").slice(-10);
+    if (last10.length !== 10) {
+      return res.status(400).json({ success: false, message: "Valid 10-digit parent phone not found on this booking" });
+    }
+
+    const type = req.body?.type === "payment_reminder" ? "payment_reminder" : "appointment_reminder";
+    const slotLabel = `${doc.appointmentDate || ""} ${doc.appointmentTime || ""}`.trim() || "Scheduled Slot";
+    const feeVal = doc.feeCharged ?? doc.amount ?? 800;
+    const waPayload = {
+      type,
+      phone: `91${last10}`,
+      parentName: doc.parentName || "Parent",
+      childName: doc.childName || "Child",
+      department: doc.department || doc.service || "Therapy",
+      dateTime: slotLabel,
+      amount: `₹${feeVal}`,
+      bookingId: `${doc.bookingId || doc._id}-${Date.now()}`,
+    };
+
+    const notifyUrls = [
+      process.env.MAIN_BACKEND_URL,
+      "http://127.0.0.1:4000",
+      "https://api.udairehab.org",
+    ].filter(Boolean);
+
+    let lastErr = "Could not reach WhatsApp service";
+    for (const base of notifyUrls) {
+      try {
+        const r = await fetch(`${base.replace(/\/$/, "")}/api/availability/notify-booking-status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(waPayload),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j?.success) {
+          return res.json({
+            success: true,
+            message:
+              type === "payment_reminder"
+                ? `Payment reminder sent to 91${last10}`
+                : `Session reminder sent to 91${last10}`,
+            data: j.data,
+          });
+        }
+        lastErr = j?.message || j?.data?.error || `HTTP ${r.status}`;
+      } catch (err) {
+        lastErr = err?.message || lastErr;
+      }
+    }
+
+    return res.status(502).json({ success: false, message: lastErr });
   } catch (error) {
     next(error);
   }
@@ -955,6 +1103,288 @@ adminRouter.get("/wallets", async (_req, res, next) => {
     const db = getMongoDb();
     const docs = await db.collection("childwallets").find({}).sort({ updatedAt: -1 }).toArray();
     res.json({ success: true, data: docs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Live Free Slots Lookup for Admin Reschedule Modal ───────────────────────
+adminRouter.get("/availability/free-slots", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const therapist = String(req.query.therapist || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, slots: [] });
+    }
+
+    // 1. Check active clinicHolidays
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        slots: [],
+      });
+    }
+
+    // 2. Determine day of week & clinic timings
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        slots: [],
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    // Filter past IST slots if date is today
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    // 3. Check occupied times for selected therapist (or general) across appointments & childSchedules
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const busySet = new Set();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    for (const a of activeAppts) {
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      if (!targetNorm || !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) {
+        if (a.appointmentTime) busySet.add(String(a.appointmentTime).trim());
+      }
+    }
+
+    if (targetNorm) {
+      for (const collName of ["childSchedules", "childschedules"]) {
+        const scheds = await db.collection(collName).find({ status: { $regex: /^active$/i } }).toArray().catch(() => []);
+        for (const sc of scheds) {
+          const slotsArr = Array.isArray(sc.recurring_slots) ? sc.recurring_slots : [];
+          for (const sl of slotsArr) {
+            const slDay = String(sl.day_of_week || sl.dayOfWeek || "").trim().toLowerCase();
+            if (slDay !== dayOfWeek.toLowerCase()) continue;
+            const slTher = normT(sl.therapist_id || sl.therapistId || sl.therapist_name || sc.therapist_id);
+            if (slTher && (slTher === targetNorm || slTher.includes(targetNorm) || targetNorm.includes(slTher))) {
+              const st = String(sl.start_time || sl.startTime || "").trim();
+              if (st) busySet.add(st);
+            }
+          }
+        }
+      }
+    }
+
+    const finalSlots = candidateTimes
+      .filter((t) => (date !== todayIST ? true : toMins(t) > nowMinsIST))
+      .map((t) => ({
+        time: t,
+        available: !busySet.has(t),
+      }));
+
+    res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Live Free Slots Lookup for Admin Reschedule Modal ───────────────────────
+adminRouter.get("/availability/free-slots", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const therapist = String(req.query.therapist || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, slots: [] });
+    }
+
+    // 1. Check active clinicHolidays
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        slots: [],
+      });
+    }
+
+    // 2. Determine day of week & clinic timings
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        slots: [],
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    // Filter past IST slots if date is today
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    // 3. Check occupied times for selected therapist (or general) across appointments & childSchedules
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const busySet = new Set();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    for (const a of activeAppts) {
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      if (!targetNorm || !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) {
+        if (a.appointmentTime) busySet.add(String(a.appointmentTime).trim());
+      }
+    }
+
+    if (targetNorm) {
+      for (const collName of ["childSchedules", "childschedules"]) {
+        const scheds = await db.collection(collName).find({ status: { $regex: /^active$/i } }).toArray().catch(() => []);
+        for (const sc of scheds) {
+          const slotsArr = Array.isArray(sc.recurring_slots) ? sc.recurring_slots : [];
+          for (const sl of slotsArr) {
+            const slDay = String(sl.day_of_week || sl.dayOfWeek || "").trim().toLowerCase();
+            if (slDay !== dayOfWeek.toLowerCase()) continue;
+            const slTher = normT(sl.therapist_id || sl.therapistId || sl.therapist_name || sc.therapist_id);
+            if (slTher && (slTher === targetNorm || slTher.includes(targetNorm) || targetNorm.includes(slTher))) {
+              const st = String(sl.start_time || sl.startTime || "").trim();
+              if (st) busySet.add(st);
+            }
+          }
+        }
+      }
+    }
+
+    const finalSlots = candidateTimes
+      .filter((t) => (date !== todayIST ? true : toMins(t) > nowMinsIST))
+      .map((t) => ({
+        time: t,
+        available: !busySet.has(t),
+      }));
+
+    res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
   } catch (error) {
     next(error);
   }
@@ -1143,6 +1573,78 @@ adminRouter.post("/availability/toggle", async (req, res, next) => {
   }
 });
 
+// ── 1-Click WhatsApp Reminder Endpoint (Session / Payment Pending) ─────────
+adminRouter.post("/webhook/messages/:id/send-reminder", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) {
+      return res.status(500).json({ success: false, message: "Database not connected" });
+    }
+    const db = getMongoDb();
+    const id = req.params.id;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { id };
+    const doc = await db.collection("webhookmessages").findOne(filter);
+    if (!doc) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const rawPhone = doc.phone || doc.rawData?.customerNumber || "";
+    const last10 = String(rawPhone).replace(/\D/g, "").slice(-10);
+    if (last10.length !== 10) {
+      return res.status(400).json({ success: false, message: "Valid 10-digit parent phone not found on this booking" });
+    }
+
+    const type = req.body?.type === "payment_reminder" ? "payment_reminder" : "appointment_reminder";
+    const slotLabel = `${doc.appointmentDate || ""} ${doc.appointmentTime || ""}`.trim() || "Scheduled Slot";
+    const feeVal = doc.feeCharged ?? doc.amount ?? 800;
+    const waPayload = {
+      type,
+      phone: `91${last10}`,
+      parentName: doc.parentName || "Parent",
+      childName: doc.childName || "Child",
+      department: doc.department || doc.service || "Therapy",
+      dateTime: slotLabel,
+      amount: `₹${feeVal}`,
+      bookingId: `${doc.bookingId || doc._id}-${Date.now()}`,
+    };
+
+    const notifyUrls = [
+      process.env.MAIN_BACKEND_URL,
+      "http://127.0.0.1:4000",
+      "https://api.udairehab.org",
+    ].filter(Boolean);
+
+    let lastErr = "Could not reach WhatsApp service";
+    for (const base of notifyUrls) {
+      try {
+        const r = await fetch(`${base.replace(/\/$/, "")}/api/availability/notify-booking-status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(waPayload),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j?.success) {
+          return res.json({
+            success: true,
+            message:
+              type === "payment_reminder"
+                ? `Payment reminder sent to 91${last10}`
+                : `Session reminder sent to 91${last10}`,
+            data: j.data,
+          });
+        }
+        lastErr = j?.message || j?.data?.error || `HTTP ${r.status}`;
+      } catch (err) {
+        lastErr = err?.message || lastErr;
+      }
+    }
+
+    return res.status(502).json({ success: false, message: lastErr });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // ── Day-Wise Clinic Timings (Mon–Sun) ─────────────────────────
 const DEFAULT_CLINIC_TIMINGS = [
   { dayOfWeek: "Monday", dayIndex: 1, isOpen: true, startTime: "10:00", endTime: "17:00", slotDurationMinutes: 45, lunchStart: "13:00", lunchEnd: "13:30" },
@@ -1247,6 +1749,148 @@ adminRouter.get("/availability/holidays", async (_req, res, next) => {
   }
 });
 
+// ── Live Free Slots Lookup for Admin Reschedule Modal ───────────────────────
+adminRouter.get("/availability/free-slots", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const therapist = String(req.query.therapist || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, slots: [] });
+    }
+
+    // 1. Check active clinicHolidays
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        slots: [],
+      });
+    }
+
+    // 2. Determine day of week & clinic timings
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        slots: [],
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    // Filter past IST slots if date is today
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    // 3. Check occupied times for selected therapist (or general) across appointments & childSchedules
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const busySet = new Set();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    for (const a of activeAppts) {
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      if (!targetNorm || !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) {
+        if (a.appointmentTime) busySet.add(String(a.appointmentTime).trim());
+      }
+    }
+
+    if (targetNorm) {
+      for (const collName of ["childSchedules", "childschedules"]) {
+        const scheds = await db.collection(collName).find({ status: { $regex: /^active$/i } }).toArray().catch(() => []);
+        for (const sc of scheds) {
+          const slotsArr = Array.isArray(sc.recurring_slots) ? sc.recurring_slots : [];
+          for (const sl of slotsArr) {
+            const slDay = String(sl.day_of_week || sl.dayOfWeek || "").trim().toLowerCase();
+            if (slDay !== dayOfWeek.toLowerCase()) continue;
+            const slTher = normT(sl.therapist_id || sl.therapistId || sl.therapist_name || sc.therapist_id);
+            if (slTher && (slTher === targetNorm || slTher.includes(targetNorm) || targetNorm.includes(slTher))) {
+              const st = String(sl.start_time || sl.startTime || "").trim();
+              if (st) busySet.add(st);
+            }
+          }
+        }
+      }
+    }
+
+    const finalSlots = candidateTimes
+      .filter((t) => (date !== todayIST ? true : toMins(t) > nowMinsIST))
+      .map((t) => ({
+        time: t,
+        available: !busySet.has(t),
+      }));
+
+    res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+  } catch (error) {
+    next(error);
+  }
+});
+
+
 adminRouter.post("/availability/holidays", async (req, res, next) => {
   try {
     await connectMongoDb();
@@ -1281,6 +1925,148 @@ adminRouter.post("/availability/holidays", async (req, res, next) => {
   }
 });
 
+// ── Live Free Slots Lookup for Admin Reschedule Modal ───────────────────────
+adminRouter.get("/availability/free-slots", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const therapist = String(req.query.therapist || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, slots: [] });
+    }
+
+    // 1. Check active clinicHolidays
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        slots: [],
+      });
+    }
+
+    // 2. Determine day of week & clinic timings
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        slots: [],
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    // Filter past IST slots if date is today
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    // 3. Check occupied times for selected therapist (or general) across appointments & childSchedules
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const busySet = new Set();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    for (const a of activeAppts) {
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      if (!targetNorm || !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) {
+        if (a.appointmentTime) busySet.add(String(a.appointmentTime).trim());
+      }
+    }
+
+    if (targetNorm) {
+      for (const collName of ["childSchedules", "childschedules"]) {
+        const scheds = await db.collection(collName).find({ status: { $regex: /^active$/i } }).toArray().catch(() => []);
+        for (const sc of scheds) {
+          const slotsArr = Array.isArray(sc.recurring_slots) ? sc.recurring_slots : [];
+          for (const sl of slotsArr) {
+            const slDay = String(sl.day_of_week || sl.dayOfWeek || "").trim().toLowerCase();
+            if (slDay !== dayOfWeek.toLowerCase()) continue;
+            const slTher = normT(sl.therapist_id || sl.therapistId || sl.therapist_name || sc.therapist_id);
+            if (slTher && (slTher === targetNorm || slTher.includes(targetNorm) || targetNorm.includes(slTher))) {
+              const st = String(sl.start_time || sl.startTime || "").trim();
+              if (st) busySet.add(st);
+            }
+          }
+        }
+      }
+    }
+
+    const finalSlots = candidateTimes
+      .filter((t) => (date !== todayIST ? true : toMins(t) > nowMinsIST))
+      .map((t) => ({
+        time: t,
+        available: !busySet.has(t),
+      }));
+
+    res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+  } catch (error) {
+    next(error);
+  }
+});
+
+
 adminRouter.delete("/availability/holidays/:date", async (req, res, next) => {
   try {
     await connectMongoDb();
@@ -1293,6 +2079,148 @@ adminRouter.delete("/availability/holidays/:date", async (req, res, next) => {
     next(error);
   }
 });
+
+// ── Live Free Slots Lookup for Admin Reschedule Modal ───────────────────────
+adminRouter.get("/availability/free-slots", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const therapist = String(req.query.therapist || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, slots: [] });
+    }
+
+    // 1. Check active clinicHolidays
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        slots: [],
+      });
+    }
+
+    // 2. Determine day of week & clinic timings
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        slots: [],
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    // Filter past IST slots if date is today
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    // 3. Check occupied times for selected therapist (or general) across appointments & childSchedules
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const busySet = new Set();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    for (const a of activeAppts) {
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      if (!targetNorm || !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) {
+        if (a.appointmentTime) busySet.add(String(a.appointmentTime).trim());
+      }
+    }
+
+    if (targetNorm) {
+      for (const collName of ["childSchedules", "childschedules"]) {
+        const scheds = await db.collection(collName).find({ status: { $regex: /^active$/i } }).toArray().catch(() => []);
+        for (const sc of scheds) {
+          const slotsArr = Array.isArray(sc.recurring_slots) ? sc.recurring_slots : [];
+          for (const sl of slotsArr) {
+            const slDay = String(sl.day_of_week || sl.dayOfWeek || "").trim().toLowerCase();
+            if (slDay !== dayOfWeek.toLowerCase()) continue;
+            const slTher = normT(sl.therapist_id || sl.therapistId || sl.therapist_name || sc.therapist_id);
+            if (slTher && (slTher === targetNorm || slTher.includes(targetNorm) || targetNorm.includes(slTher))) {
+              const st = String(sl.start_time || sl.startTime || "").trim();
+              if (st) busySet.add(st);
+            }
+          }
+        }
+      }
+    }
+
+    const finalSlots = candidateTimes
+      .filter((t) => (date !== todayIST ? true : toMins(t) > nowMinsIST))
+      .map((t) => ({
+        time: t,
+        available: !busySet.has(t),
+      }));
+
+    res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+  } catch (error) {
+    next(error);
+  }
+});
+
 
 // ── Notifications Center ──────────────────────────────────
 adminRouter.get("/notifications", async (_req, res, next) => {

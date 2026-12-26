@@ -5,7 +5,7 @@ import path from "node:path";
 import mongoose from "mongoose";
 import Razorpay from "razorpay";
 import { config } from "../config.js";
-import { calculateAppointmentFee, normalizeAppointmentDate, saveMsg91Appointment } from "../services/msg91AppointmentService.js";
+import { calculateAppointmentFee, getClinicFeeSettings, normalizeAppointmentDate, saveMsg91Appointment } from "../services/msg91AppointmentService.js";
 import { getAvailableDates, getAvailableSlots, getDepartments, normalizeDepartment } from "../services/bookingService.js";
 import { getAllClinicHolidays, getClinicHolidayForDate } from "../models/ClinicHoliday.js";
 import { getAllClinicTimings } from "../models/ClinicTiming.js";
@@ -492,8 +492,14 @@ const handleSlots = async (req, res, next) => {
         const isToday = date === todayIST;
         let availableSlotsList = slots.filter((s) => s.isAvailable !== false);
         if (isToday) {
-            const nowIST = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
-            const currentTotalMins = nowIST.getHours() * 60 + nowIST.getMinutes();
+            const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false,
+                timeZone: "Asia/Kolkata",
+            }).format(new Date());
+            const [istH, istM] = istTimeParts.split(":").map(Number);
+            const currentTotalMins = (Number.isFinite(istH) ? istH : 0) * 60 + (Number.isFinite(istM) ? istM : 0);
             availableSlotsList = availableSlotsList.filter((s) => {
                 const slotTimeStr = String(s.time || s.label || "").trim();
                 const slotMins = parseTimeToMinutes(slotTimeStr);
@@ -896,13 +902,14 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
         // Clear stale in-memory cached department so past selections never leak into future sessions
         clearRecentDepartmentSelection(cleanPhone);
         // 5. Razorpay dynamic payment link integration
+        const bookingFeeSettings = await getClinicFeeSettings(db);
         let paymentUrl = "";
         let paymentLinkId = "";
-        const fee = appointment.feeCharged ?? appointment.amount ?? 800;
+        const fee = appointment.feeCharged ?? appointment.amount ?? bookingFeeSettings.newOfflineFee ?? 800;
         try {
             const keyId = process.env.RAZORPAY_KEY_ID || config.razorpayKeyId;
             const keySecret = process.env.RAZORPAY_KEY_SECRET || config.razorpayKeySecret;
-            if (keyId && keySecret) {
+            if (keyId && keySecret && bookingFeeSettings.allowOnlinePayment) {
                 const razorpay = new Razorpay({
                     key_id: keyId,
                     key_secret: keySecret,
@@ -1067,13 +1074,15 @@ msg91BookingRouter.all("/calculate-fee", async (req, res) => {
         // Only lock to Counselling if patient is strictly a new first-time patient!
         const department = isNew ? "Child and Parental Counselling" : normalizeDepartment(rawDept);
         const session_frequency = String(data.session_frequency ?? data.sessionFrequency ?? data.frequency ?? "").trim();
+        const dbForFee = isMongoConnected() ? getMongoDb() : mongoose.connection.db;
+        const feeSettings = await getClinicFeeSettings(dbForFee);
         if (cleanPhone) {
-            const db = isMongoConnected() ? getMongoDb() : mongoose.connection.db;
+            const db = dbForFee;
             const pmsLookup = await lookupPmsChildSchedule(db, cleanPhone);
             if (pmsLookup?.primaryDoc && pmsLookup.allSlots.length > 0 && !session_frequency) {
                 const totalSessions = pmsLookup.allSlots.length;
                 const customFee = Number(pmsLookup.primaryDoc.session_fee ?? pmsLookup.primaryDoc.sessionFee ?? 0);
-                const perSessionPrice = customFee > 0 ? customFee : 1500;
+                const perSessionPrice = customFee > 0 ? customFee : feeSettings.defaultRoutinePerSessionFee;
                 const amount = perSessionPrice * totalSessions;
                 console.log(`[calculate-fee] Prescribed schedule for ${cleanPhone}: ${totalSessions} × ₹${perSessionPrice} = ₹${amount}`);
                 return res.json({
@@ -1086,6 +1095,8 @@ msg91BookingRouter.all("/calculate-fee", async (req, res) => {
                     total_amount: amount,
                     per_session_price: perSessionPrice,
                     sessions: totalSessions,
+                    allowOnlinePayment: feeSettings.allowOnlinePayment,
+                    allowOfflinePayment: feeSettings.allowOfflinePayment,
                     data: {
                         amount,
                         totalSessions,
@@ -1093,6 +1104,8 @@ msg91BookingRouter.all("/calculate-fee", async (req, res) => {
                         feeCharged: amount,
                         total_amount: amount,
                         per_session_price: perSessionPrice,
+                        allowOnlinePayment: feeSettings.allowOnlinePayment,
+                        allowOfflinePayment: feeSettings.allowOfflinePayment,
                     },
                 });
             }
@@ -1102,6 +1115,7 @@ msg91BookingRouter.all("/calculate-fee", async (req, res) => {
             appointmentType,
             department,
             session_frequency,
+            settings: feeSettings,
         });
         console.log(`[calculate-fee] isNew=${isNew} dept=${department} type=${appointmentType} freq=${session_frequency} => ₹${amount} (${totalSessions} session(s))`);
         return res.json({
@@ -1111,7 +1125,15 @@ msg91BookingRouter.all("/calculate-fee", async (req, res) => {
             feeCharged,
             fee: feeCharged,
             sessions: totalSessions,
-            data: { amount, totalSessions, feeCharged }
+            allowOnlinePayment: feeSettings.allowOnlinePayment,
+            allowOfflinePayment: feeSettings.allowOfflinePayment,
+            data: {
+                amount,
+                totalSessions,
+                feeCharged,
+                allowOnlinePayment: feeSettings.allowOnlinePayment,
+                allowOfflinePayment: feeSettings.allowOfflinePayment,
+            },
         });
     }
     catch (error) {
@@ -2301,9 +2323,10 @@ async function handleCustomSlots(req, res) {
                 }
             }
         }
-        // 6. Dynamic Pricing Calculation: use child's admin-configured session_fee if set, else fallback 1500
+        // 6. Dynamic Pricing Calculation: use child's admin-configured session_fee if set, else fallback from Fee Settings
+        const feeSettings = await getClinicFeeSettings(db);
         const customFeePerSession = Number(scheduleDoc?.session_fee ?? scheduleDoc?.sessionFee ?? pmsLookup?.primaryDoc?.session_fee ?? 0);
-        const effectivePerSessionFee = customFeePerSession > 0 ? customFeePerSession : 1500;
+        const effectivePerSessionFee = customFeePerSession > 0 ? customFeePerSession : feeSettings.defaultRoutinePerSessionFee;
         const grossPayable = requestedCount * effectivePerSessionFee;
         const walletDoc = await db.collection("childwallets").findOne({ phone: cleanPhone }).catch(() => null);
         const walletBalance = Number(walletDoc?.balance || 0);
@@ -2334,7 +2357,7 @@ async function handleCustomSlots(req, res) {
         let paymentLinkId = "";
         const keyId = process.env.RAZORPAY_KEY_ID || config.razorpayKeyId;
         const keySecret = process.env.RAZORPAY_KEY_SECRET || config.razorpayKeySecret;
-        if (totalPayable > 0 && keyId && keySecret) {
+        if (totalPayable > 0 && feeSettings.allowOnlinePayment && keyId && keySecret) {
             try {
                 const razorpay = new Razorpay({ key_id: keyId, key_secret: keySecret });
                 const customerContact = cleanPhone.startsWith("+") ? cleanPhone : `+91${cleanPhone.slice(-10)}`;

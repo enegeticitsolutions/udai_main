@@ -2,6 +2,7 @@ import { createApp } from "./app.js";
 import { config } from "./config.js";
 import { ensureStorageDir } from "./lib/fileStore.js";
 import { closeMongoDb, connectMongoDb } from "./lib/mongodb.js";
+import { startAppointmentReminderScheduler } from "./services/reminderScheduler.js";
 async function bootstrap() {
     // Print startup diagnostics for production debugging
     const rawUri = process.env.MONGODB_URI ?? "";
@@ -25,6 +26,7 @@ async function bootstrap() {
     const app = createApp();
     app.listen(config.port, () => {
         console.log(`🚀 UDAI backend listening on http://localhost:${config.port}`);
+        startAppointmentReminderScheduler();
     });
 }
 bootstrap().catch((error) => {

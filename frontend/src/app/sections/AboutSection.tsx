@@ -17,7 +17,7 @@ export function AboutSection() {
             <div className="absolute -left-4 -top-4 hidden h-28 w-28 rounded-full bg-amber-200/60 blur-[1px] sm:block" />
             <div className="relative overflow-hidden rounded-[1.2rem] border border-[#f0e4d8] bg-white shadow-[0_24px_50px_rgba(41,29,22,0.14)] sm:rounded-[2rem]">
               <ImageWithFallback
-                src="/images/about.png"
+                src="/images/about.jpg"
                 alt="About UDAI - Moments of Joy and Learning"
                 className="w-full h-auto block object-contain"
               />

@@ -1303,7 +1303,16 @@ export async function getAvailableDates(
   const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-  for (let i = 0; i <= 4; i++) {
+  const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZone: "Asia/Kolkata",
+  }).format(new Date());
+  const [istH, istM] = istTimeParts.split(":").map(Number);
+  const currentTotalMinsIST = (Number.isFinite(istH) ? istH : 0) * 60 + (Number.isFinite(istM) ? istM : 0);
+
+  for (let i = 0; i < 30 && results.length < 7; i++) {
     const d = new Date(localDate);
     d.setDate(d.getDate() + i);
 
@@ -1318,7 +1327,14 @@ export async function getAvailableDates(
       if (specialTherapists.length === 0) continue;
     }
 
-    const slots = await getAvailableSlots(normalizedDept, dateStr);
+    let slots = await getAvailableSlots(normalizedDept, dateStr);
+    if (i === 0) {
+      slots = slots.filter((s: any) => {
+        const [sh, sm] = String(s.time || "").split(":").map(Number);
+        if (!Number.isFinite(sh) || !Number.isFinite(sm)) return true;
+        return sh * 60 + sm > currentTotalMinsIST;
+      });
+    }
     if (slots.length > 0) {
       const weekdayStr = weekdays[d.getDay()];
       const dayStr = d.getDate();

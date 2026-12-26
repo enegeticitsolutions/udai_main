@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from "react";
-import { getSchedules } from "../services/adminApi";
+import { getSchedules, getAdminBootstrap } from "../services/adminApi";
 
 // All API calls use relative paths so Nginx on pms.datamoshtechnologies.com
 // proxies them to the admin backend (port 5003) without any cross-origin issues.
@@ -164,6 +164,14 @@ function getStatusBadge(status) {
     bg = "#fee2e2";
     color = "#991b1b";
     label = "Cancelled";
+  } else if (s.includes("no-show") || s.includes("noshow")) {
+    bg = "#f3e8ff";
+    color = "#6b21a8";
+    label = "No-Show";
+  } else if (s.includes("complet")) {
+    bg = "#dbeafe";
+    color = "#1e40af";
+    label = "Completed";
   } else if (s.includes("resched")) {
     bg = "#e0f2fe";
     color = "#0369a1";
@@ -199,12 +207,15 @@ function getStatusBadge(status) {
 export default function WhatsAppMessagesPage() {
   const [messages, setMessages] = useState([]);
   const [childSchedules, setChildSchedules] = useState([]);
+  const [activeTherapists, setActiveTherapists] = useState([]);
+  const [rescheduleSlotsInfo, setRescheduleSlotsInfo] = useState({ loading: false, closed: false, reason: "", slots: [] });
   const [walletsMap, setWalletsMap] = useState({});
   const [walletModal, setWalletModal] = useState(null);
   const [walletRefundAmt, setWalletRefundAmt] = useState("");
   const [walletBusy, setWalletBusy] = useState(false);
   const [editingDetailsInfo, setEditingDetailsInfo] = useState(false);
   const [detailsEditForm, setDetailsEditForm] = useState({ parentName: "", age: "", concern: "" });
+  const [statusReasonNote, setStatusReasonNote] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [lastRefresh, setLastRefresh] = useState(null);
@@ -267,7 +278,53 @@ export default function WhatsAppMessagesPage() {
         else if (Array.isArray(res?.data)) setChildSchedules(res.data);
       })
       .catch(() => {});
+    getAdminBootstrap()
+      .then((data) => {
+        const list = Array.isArray(data?.therapists) ? data.therapists : [];
+        const seen = new Set();
+        const cleaned = [];
+        list
+          .filter((t) => t.active !== false)
+          .forEach((t) => {
+            const name = String(t.name || t.therapistName || "").trim();
+            const key = name.replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "").trim().toLowerCase();
+            if (name && key && !seen.has(key)) {
+              seen.add(key);
+              cleaned.push({ name, department: t.department || "" });
+            }
+          });
+        setActiveTherapists(cleaned);
+      })
+      .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (!rescheduleItem || !rescheduleDate || !/^\d{4}-\d{2}-\d{2}$/.test(rescheduleDate)) return;
+    let cancelled = false;
+    setRescheduleSlotsInfo((prev) => ({ ...prev, loading: true }));
+    const qs = new URLSearchParams({
+      date: rescheduleDate,
+      ...(rescheduleTherapist ? { therapist: rescheduleTherapist } : {}),
+    });
+    fetch(`/api/admin/availability/free-slots?${qs.toString()}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (cancelled || !j) return;
+        const slots = Array.isArray(j.slots) ? j.slots : [];
+        setRescheduleSlotsInfo({
+          loading: false,
+          closed: Boolean(j.closed),
+          reason: j.reason || "",
+          slots,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setRescheduleSlotsInfo({ loading: false, closed: false, reason: "", slots: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rescheduleItem, rescheduleDate, rescheduleTherapist]);
 
   const findChildScheduleByPhone = useCallback(
     (rawPhone) => {
@@ -336,6 +393,10 @@ export default function WhatsAppMessagesPage() {
 
   // Toggle individual session completion checkbox (persists to sessionSchedule in DB)
   const handleToggleSessionCompleted = async (msg, sessionIndex) => {
+    if (String(msg.status || "").toLowerCase() === "cancelled") {
+      showToast("Booking is cancelled. Revert status first to update sessions.");
+      return;
+    }
     const targetId = msg._id || msg.id;
     if (!targetId) return;
 
@@ -398,6 +459,34 @@ export default function WhatsAppMessagesPage() {
       showToast("Payment marked as Paid successfully! ✓");
     } catch (err) {
       alert("Failed to mark as paid: " + err.message);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  // 1b. 1-Click WhatsApp Reminder (Payment Pending or Session Reminder)
+  const handleSendReminder = async (msg, type) => {
+    setOpenMenuId(null);
+    const targetId = msg._id || msg.id;
+    if (!targetId) return;
+    try {
+      setIsUpdating(true);
+      const res = await fetch(`/api/admin/webhook/messages/${targetId}/send-reminder`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.message || "Failed to send WhatsApp reminder");
+      }
+      showToast(
+        type === "payment_reminder"
+          ? "Payment reminder sent on WhatsApp! 💸"
+          : "Session reminder sent on WhatsApp! ⏰"
+      );
+    } catch (err) {
+      alert("Reminder failed: " + err.message);
     } finally {
       setIsUpdating(false);
     }
@@ -1474,6 +1563,32 @@ export default function WhatsAppMessagesPage() {
                             </button>
                           )}
 
+                          {/* 1-Click Payment Pending Reminder (unpaid & active rows) */}
+                          {!isPaid && String(statusVal).toLowerCase() !== "cancelled" && (
+                            <button
+                              type="button"
+                              onClick={() => handleSendReminder(msg, "payment_reminder")}
+                              style={{ ...menuItemStyle, color: "#b45309" }}
+                              onMouseEnter={(e) => (e.currentTarget.style.background = "#fffbeb")}
+                              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                            >
+                              <span style={{ fontSize: 14 }}>💸</span> Send Payment Reminder
+                            </button>
+                          )}
+
+                          {/* 1-Click Session Reminder (non-cancelled rows) */}
+                          {String(statusVal).toLowerCase() !== "cancelled" && (
+                            <button
+                              type="button"
+                              onClick={() => handleSendReminder(msg, "appointment_reminder")}
+                              style={{ ...menuItemStyle, color: "#1d4ed8" }}
+                              onMouseEnter={(e) => (e.currentTarget.style.background = "#eff6ff")}
+                              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                            >
+                              <span style={{ fontSize: 14 }}>⏰</span> Send Session Reminder
+                            </button>
+                          )}
+
                           {/* Wallet & Refund */}
                           <button
                             type="button"
@@ -1613,7 +1728,13 @@ export default function WhatsAppMessagesPage() {
 
             <div style={{ background: "#f8fafc", padding: 12, borderRadius: 8, marginBottom: 16, fontSize: 13 }}>
               <div>
-                <strong>Child:</strong> {rescheduleItem.childName || rescheduleItem.rawData?.childName || "—"}
+                <strong>Child:</strong>{" "}
+                {(() => {
+                  const rawN = rescheduleItem.childName || rescheduleItem.rawData?.childName || "";
+                  if (!isPlaceholderValue(rawN)) return rawN;
+                  const schedM = findChildScheduleByPhone(rescheduleItem.phone || rescheduleItem.rawData?.customerNumber || "");
+                  return schedM?.child_name || "Not specified";
+                })()}
               </div>
               <div style={{ marginTop: 4 }}>
                 <strong>Phone:</strong> {rescheduleItem.phone || rescheduleItem.rawData?.customerNumber || "—"}
@@ -1631,33 +1752,68 @@ export default function WhatsAppMessagesPage() {
                 <input
                   type="date"
                   required
+                  min={new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date())}
                   value={rescheduleDate}
                   onChange={(e) => setRescheduleDate(e.target.value)}
                   style={inputStyle}
                 />
+                {rescheduleSlotsInfo.closed && (
+                  <div style={{ marginTop: 6, fontSize: 11.5, fontWeight: 600, color: "#b91c1c" }}>
+                    ⚠️ {rescheduleSlotsInfo.reason || "Clinic is closed on this date."}
+                  </div>
+                )}
               </div>
 
               <div style={{ marginBottom: 14 }}>
-                <label style={labelStyle}>New Appointment Time / Slot</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. 10:00 AM or 11:30"
-                  value={rescheduleTime}
-                  onChange={(e) => setRescheduleTime(e.target.value)}
-                  style={inputStyle}
-                />
+                <label style={labelStyle}>New Appointment Time / Slot (Available Slots)</label>
+                {rescheduleSlotsInfo.loading ? (
+                  <div style={{ ...inputStyle, color: "#64748b", background: "#f8fafc" }}>Loading available slots...</div>
+                ) : rescheduleSlotsInfo.slots.length > 0 ? (
+                  <select
+                    required
+                    value={rescheduleTime}
+                    onChange={(e) => setRescheduleTime(e.target.value)}
+                    style={{ ...inputStyle, background: "#fff" }}
+                  >
+                    <option value="">-- Select Available Slot --</option>
+                    {rescheduleSlotsInfo.slots.map((sl) => (
+                      <option key={sl.time} value={sl.time} disabled={!sl.available}>
+                        {sl.time} {sl.available ? "(Available)" : "(Booked)"}
+                      </option>
+                    ))}
+                    {rescheduleTime && !rescheduleSlotsInfo.slots.some((sl) => sl.time === rescheduleTime) && (
+                      <option value={rescheduleTime}>{rescheduleTime} (Current)</option>
+                    )}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    required
+                    placeholder={rescheduleSlotsInfo.closed ? "No slots (Clinic closed)" : "e.g. 10:00 or 11:30"}
+                    value={rescheduleTime}
+                    onChange={(e) => setRescheduleTime(e.target.value)}
+                    style={inputStyle}
+                  />
+                )}
               </div>
 
               <div style={{ marginBottom: 20 }}>
-                <label style={labelStyle}>Assigned Therapist (Optional)</label>
-                <input
-                  type="text"
-                  placeholder="e.g. Dr. Sakshi or Occupational Therapy"
+                <label style={labelStyle}>Assigned Therapist</label>
+                <select
                   value={rescheduleTherapist}
                   onChange={(e) => setRescheduleTherapist(e.target.value)}
-                  style={inputStyle}
-                />
+                  style={{ ...inputStyle, background: "#fff" }}
+                >
+                  <option value="">-- Select Therapist --</option>
+                  {activeTherapists.map((t) => (
+                    <option key={t.name} value={t.name}>
+                      {t.name}{t.department ? ` (${t.department})` : ""}
+                    </option>
+                  ))}
+                  {rescheduleTherapist && !activeTherapists.some((t) => t.name === rescheduleTherapist) && (
+                    <option value={rescheduleTherapist}>{rescheduleTherapist}</option>
+                  )}
+                </select>
               </div>
 
               <div style={{ display: "flex", gap: 10, justifyContent: "flex-end" }}>
@@ -1878,24 +2034,135 @@ export default function WhatsAppMessagesPage() {
               );
             })()}
 
+            {/* ── Full Admin Status, Revert & Payment Controls ── */}
+            {(() => {
+              const currStatus = String(detailsItem.status || "confirmed").toLowerCase();
+              const isModalCancelled = currStatus === "cancelled";
+              const currPayStatus = String(detailsItem.paymentStatus || detailsItem.rawData?.paymentStatus || "pending").toLowerCase();
+              const applyAdminUpdate = async (patchPayload, toastText) => {
+                const targetId = detailsItem._id || detailsItem.id;
+                setIsUpdating(true);
+                try {
+                  const ok = await patchMessage(targetId, {
+                    ...patchPayload,
+                    ...(statusReasonNote.trim() ? { statusNote: statusReasonNote.trim() } : {}),
+                  });
+                  if (!ok) throw new Error("Failed to update");
+                  const newAudit = statusReasonNote.trim() || patchPayload.status || patchPayload.paymentStatus
+                    ? [
+                        ...(Array.isArray(detailsItem.auditLog) ? detailsItem.auditLog : []),
+                        {
+                          action: patchPayload.status ? `Status -> ${patchPayload.status}` : `Payment -> ${patchPayload.paymentStatus}`,
+                          note: statusReasonNote.trim(),
+                          at: new Date().toISOString(),
+                        },
+                      ]
+                    : detailsItem.auditLog;
+                  const nextItem = { ...detailsItem, ...patchPayload, auditLog: newAudit };
+                  setMessages((prev) => prev.map((m) => (m._id === targetId || m.id === targetId ? { ...m, ...patchPayload, auditLog: newAudit } : m)));
+                  setDetailsItem(nextItem);
+                  setStatusReasonNote("");
+                  showToast(toastText);
+                } catch (err) {
+                  alert(err.message);
+                } finally {
+                  setIsUpdating(false);
+                }
+              };
+
+              return (
+                <div style={{ marginTop: 14, padding: 12, borderRadius: 8, background: isModalCancelled ? "#fef2f2" : "#f8fafc", border: isModalCancelled ? "1px solid #fecaca" : "1px solid #e2e8f0", display: "grid", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                    <strong style={{ fontSize: 12.5, color: "#1e293b" }}>🛡️ Admin Booking &amp; Payment Controls</strong>
+                    {isModalCancelled && (
+                      <button
+                        type="button"
+                        disabled={isUpdating}
+                        onClick={() => applyAdminUpdate({ status: "confirmed", bookingStatus: "confirmed" }, "Booking restored to Confirmed!")}
+                        style={{ padding: "5px 10px", borderRadius: 6, border: "none", background: "#16a34a", color: "#fff", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}
+                      >
+                        ↻ Revert / Restore Booking
+                      </button>
+                    )}
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <div>
+                      <label style={{ ...labelStyle, marginBottom: 4 }}>Booking Status</label>
+                      <select
+                        value={currStatus}
+                        disabled={isUpdating}
+                        onChange={(e) => applyAdminUpdate({ status: e.target.value, bookingStatus: e.target.value }, `Booking status updated to ${e.target.value}`)}
+                        style={{ ...inputStyle, padding: "6px 8px", fontSize: 12, background: "#fff" }}
+                      >
+                        <option value="pending">Pending</option>
+                        <option value="confirmed">Confirmed</option>
+                        <option value="completed">Completed</option>
+                        <option value="no-show">No-Show</option>
+                        <option value="cancelled">Cancelled</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ ...labelStyle, marginBottom: 4 }}>Payment Status</label>
+                      <select
+                        value={currPayStatus === "paid" ? "completed" : currPayStatus}
+                        disabled={isUpdating}
+                        onChange={(e) => applyAdminUpdate({ paymentStatus: e.target.value }, `Payment status updated to ${e.target.value}`)}
+                        style={{ ...inputStyle, padding: "6px 8px", fontSize: 12, background: "#fff" }}
+                      >
+                        <option value="pending">Pending</option>
+                        <option value="completed">Paid / Completed</option>
+                        <option value="refunded">Refunded</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <input
+                    type="text"
+                    placeholder="Optional reason / audit note (e.g. Parent called to restore)"
+                    value={statusReasonNote}
+                    onChange={(e) => setStatusReasonNote(e.target.value)}
+                    style={{ ...inputStyle, padding: "6px 8px", fontSize: 11.5, background: "#fff" }}
+                  />
+
+                  {Array.isArray(detailsItem.auditLog) && detailsItem.auditLog.length > 0 && (
+                    <div style={{ fontSize: 11, color: "#64748b", borderTop: "1px solid #e2e8f0", paddingTop: 6 }}>
+                      <strong>Recent Changes:</strong>{" "}
+                      {detailsItem.auditLog.slice(-2).reverse().map((a, idx) => (
+                        <span key={idx} style={{ display: "block" }}>
+                          • {a.action}{a.note ? ` — "${a.note}"` : ""}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* ── Multi-Session Schedule Breakdown ── */}
             {(() => {
               const modalSchedule = getScheduleDays(detailsItem);
               const modalTotal = modalSchedule.length;
               const modalDone = modalSchedule.filter((s) => Boolean(s.completed)).length;
+              const isModalCancelled = String(detailsItem.status || "").toLowerCase() === "cancelled";
               return (
                 <div style={{ marginTop: 14, padding: 12, background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                     <strong style={{ color: "#1e293b", fontSize: 13 }}>
                       📅 Session Checklist ({modalDone}/{modalTotal} Done • {modalTotal - modalDone} Remaining)
                     </strong>
-                    <span style={{ fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 6, background: modalTotal > 1 ? "#eff6ff" : "#f1f5f9", color: modalTotal > 1 ? "#1d4ed8" : "#475569" }}>
-                      {detailsItem.session_frequency || (modalTotal > 1 ? `${modalTotal} Sessions` : "Single Session")}
+                    <span style={{ fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 6, background: isModalCancelled ? "#fee2e2" : modalTotal > 1 ? "#eff6ff" : "#f1f5f9", color: isModalCancelled ? "#991b1b" : modalTotal > 1 ? "#1d4ed8" : "#475569" }}>
+                      {isModalCancelled ? "Cancelled" : (detailsItem.session_frequency || (modalTotal > 1 ? `${modalTotal} Sessions` : "Single Session"))}
                     </span>
                   </div>
-                  <div style={{ display: "grid", gap: 6 }}>
+                  {isModalCancelled && (
+                    <div style={{ marginBottom: 8, padding: "6px 10px", borderRadius: 6, background: "#fee2e2", color: "#991b1b", fontSize: 11.5, fontWeight: 600 }}>
+                      Booking is Cancelled — session checklist &amp; reschedule are disabled. Click "Revert / Restore Booking" above to re-enable.
+                    </div>
+                  )}
+                  <div style={{ display: "grid", gap: 6, opacity: isModalCancelled ? 0.65 : 1 }}>
                     {modalSchedule.map((s, sIdx) => {
-                      const isDone = Boolean(s.completed);
+                      const isDone = !isModalCancelled && Boolean(s.completed);
                       return (
                         <label
                           key={sIdx}
@@ -1904,19 +2171,20 @@ export default function WhatsAppMessagesPage() {
                             justifyContent: "space-between",
                             alignItems: "center",
                             padding: "7px 10px",
-                            background: isDone ? "#f0fdf4" : "#fff",
+                            background: isModalCancelled ? "#fef2f2" : isDone ? "#f0fdf4" : "#fff",
                             borderRadius: 6,
-                            border: isDone ? "1px solid #bbf7d0" : "1px solid #e2e8f0",
+                            border: isModalCancelled ? "1px solid #fecaca" : isDone ? "1px solid #bbf7d0" : "1px solid #e2e8f0",
                             fontSize: 12.5,
-                            cursor: "pointer",
+                            cursor: isModalCancelled ? "not-allowed" : "pointer",
                           }}
                         >
-                          <span style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, color: isDone ? "#15803d" : "#334155", textDecoration: isDone ? "line-through" : "none" }}>
+                          <span style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, color: isModalCancelled ? "#991b1b" : isDone ? "#15803d" : "#334155", textDecoration: isDone ? "line-through" : "none" }}>
                             <input
                               type="checkbox"
                               checked={isDone}
+                              disabled={isModalCancelled}
                               onChange={() => handleToggleSessionCompleted(detailsItem, sIdx)}
-                              style={{ cursor: "pointer", accentColor: "#16a34a", width: 15, height: 15 }}
+                              style={{ cursor: isModalCancelled ? "not-allowed" : "pointer", accentColor: "#16a34a", width: 15, height: 15 }}
                             />
                             <span>
                               🗓️ Session {s.sessionNumber || sIdx + 1}: {s.date} {s.day ? `(${s.day})` : ""}
@@ -1931,27 +2199,33 @@ export default function WhatsAppMessagesPage() {
                             <span style={{ fontWeight: 700, color: "#4338ca", whiteSpace: "nowrap" }}>
                               🕒 {s.time}
                             </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                handleOpenReschedule(detailsItem, sIdx);
-                              }}
-                              style={{
-                                fontSize: 10.5,
-                                fontWeight: 700,
-                                padding: "2px 7px",
-                                borderRadius: 4,
-                                border: "1px solid #cbd5e1",
-                                background: "#f8fafc",
-                                color: "#2563eb",
-                                cursor: "pointer",
-                              }}
-                              title={`Reschedule only Session ${s.sessionNumber || sIdx + 1}`}
-                            >
-                              ↻ Reschedule
-                            </button>
+                            {isModalCancelled ? (
+                              <span style={{ fontSize: 10.5, fontWeight: 700, padding: "2px 6px", borderRadius: 4, background: "#fee2e2", color: "#991b1b" }}>
+                                Cancelled
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  handleOpenReschedule(detailsItem, sIdx);
+                                }}
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  padding: "2px 7px",
+                                  borderRadius: 4,
+                                  border: "1px solid #cbd5e1",
+                                  background: "#f8fafc",
+                                  color: "#2563eb",
+                                  cursor: "pointer",
+                                }}
+                                title={`Reschedule only Session ${s.sessionNumber || sIdx + 1}`}
+                              >
+                                ↻ Reschedule
+                              </button>
+                            )}
                           </span>
                         </label>
                       );
