@@ -832,6 +832,9 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
       transactionId,
       sessionSchedule,
       statusNote,
+      paidOnlineAmount,
+      offlineDueAmount,
+      offlinePaidAmount,
     } = req.body;
 
     const existingBefore = await db.collection("webhookmessages").findOne(filter);
@@ -859,6 +862,9 @@ adminRouter.patch("/webhook/messages/:id", async (req, res, next) => {
     if (paymentStatus !== undefined) updateData.paymentStatus = paymentStatus;
     if (paymentMode !== undefined) updateData.paymentMode = paymentMode;
     if (transactionId !== undefined) updateData.transactionId = transactionId;
+    if (paidOnlineAmount !== undefined) updateData.paidOnlineAmount = Number(paidOnlineAmount);
+    if (offlineDueAmount !== undefined) updateData.offlineDueAmount = Number(offlineDueAmount);
+    if (offlinePaidAmount !== undefined) updateData.offlinePaidAmount = Number(offlinePaidAmount);
     if (Array.isArray(sessionSchedule)) updateData.sessionSchedule = sessionSchedule;
     updateData.updatedAt = new Date();
 
@@ -1074,6 +1080,173 @@ adminRouter.post("/webhook/messages/:id/send-reminder", async (req, res, next) =
     }
 
     return res.status(502).json({ success: false, message: lastErr });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Collect Remaining Offline Balance ──────────────────────────────────────
+adminRouter.post("/webhook/messages/:id/collect-offline", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) {
+      return res.status(500).json({ success: false, message: "Database not connected" });
+    }
+    const db = getMongoDb();
+    const id = req.params.id;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { id };
+    const doc = await db.collection("webhookmessages").findOne(filter);
+    if (!doc) {
+      return res.status(404).json({ success: false, message: "Booking not found" });
+    }
+
+    const totalFee = Number(doc.feeCharged ?? doc.amount ?? 0);
+    const paidOnline = Number(doc.paidOnlineAmount ?? 0);
+    const prevOfflinePaid = Number(doc.offlinePaidAmount ?? 0);
+    const currentDue = Number(
+      doc.offlineDueAmount !== undefined
+        ? doc.offlineDueAmount
+        : Math.max(0, totalFee - paidOnline - prevOfflinePaid)
+    );
+    const collectAmt = Number(req.body?.collectedAmount ?? currentDue);
+    if (!collectAmt || collectAmt <= 0) {
+      return res.status(400).json({ success: false, message: "No offline due remaining to collect" });
+    }
+
+    const newOfflinePaid = prevOfflinePaid + collectAmt;
+    const newDue = Math.max(0, currentDue - collectAmt);
+    const nextPayStatus = newDue === 0 ? "paid" : "partial";
+    const payMode = String(req.body?.paymentMode || (paidOnline > 0 ? "online+offline" : "offline"));
+    const nowIso = new Date().toISOString();
+
+    const patch = {
+      offlinePaidAmount: newOfflinePaid,
+      offlineDueAmount: newDue,
+      paymentStatus: nextPayStatus,
+      paymentMode: payMode,
+      updatedAt: new Date(),
+    };
+
+    const updated = await db.collection("webhookmessages").findOneAndUpdate(
+      filter,
+      {
+        $set: patch,
+        $push: {
+          auditLog: {
+            action: `Offline Paid: ₹${collectAmt} (${payMode})`,
+            note: newDue === 0 ? "Full balance settled" : `Remaining due: ₹${newDue}`,
+            at: nowIso,
+          },
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (doc.bookingId) {
+      await db.collection("appointments").updateMany(
+        { bookingId: doc.bookingId },
+        { $set: { ...patch, updatedAt: nowIso } }
+      );
+    }
+
+    res.json({ success: true, data: updated.value || updated });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Dynamic Coupons CRUD Endpoints ─────────────────────────────────────────
+adminRouter.get("/coupons", async (_req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.json({ success: true, data: [] });
+    const db = getMongoDb();
+    const docs = await db.collection("coupons").find({}).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: docs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.post("/coupons", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
+    const { code, discountType, discountValue, description, minAmount, expiresAt, isActive, autoApply } = req.body || {};
+    const cleanCode = String(code || "").trim().toUpperCase();
+    const numVal = Number(discountValue);
+    if (!cleanCode || !numVal || numVal <= 0) {
+      return res.status(400).json({ success: false, message: "Valid coupon code and positive discountValue required" });
+    }
+    const db = getMongoDb();
+    const now = new Date();
+    const type =
+      discountType === "percent" || discountType === "per_session" ? discountType : "flat";
+    if (type === "percent" && numVal > 100) {
+      return res.status(400).json({ success: false, message: "Percentage discount cannot exceed 100" });
+    }
+    await db.collection("coupons").updateOne(
+      { code: cleanCode },
+      {
+        $set: {
+          code: cleanCode,
+          discountType: type,
+          discountValue: numVal,
+          description: String(description || "").trim(),
+          minAmount: Number(minAmount || 0),
+          expiresAt: String(expiresAt || "").trim(),
+          isActive: isActive !== false,
+          autoApply: Boolean(autoApply),
+          updatedAt: now,
+        },
+        $setOnInsert: { usageCount: 0, createdAt: now },
+      },
+      { upsert: true }
+    );
+    const docs = await db.collection("coupons").find({}).sort({ createdAt: -1 }).toArray();
+    res.json({ success: true, data: docs });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.patch("/coupons/:id", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
+    const db = getMongoDb();
+    const id = req.params.id;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { code: String(id).toUpperCase() };
+    const { isActive, autoApply, discountType, discountValue, description, minAmount, expiresAt } = req.body || {};
+    const updateData = { updatedAt: new Date() };
+    if (isActive !== undefined) updateData.isActive = Boolean(isActive);
+    if (autoApply !== undefined) updateData.autoApply = Boolean(autoApply);
+    if (discountType !== undefined)
+      updateData.discountType =
+        discountType === "percent" || discountType === "per_session" ? discountType : "flat";
+    if (discountValue !== undefined) updateData.discountValue = Number(discountValue);
+    if (description !== undefined) updateData.description = String(description).trim();
+    if (minAmount !== undefined) updateData.minAmount = Number(minAmount || 0);
+    if (expiresAt !== undefined) updateData.expiresAt = String(expiresAt || "").trim();
+
+    const updated = await db.collection("coupons").findOneAndUpdate(filter, { $set: updateData }, { returnDocument: "after" });
+    const doc = updated.value || updated;
+    if (!doc) return res.status(404).json({ success: false, message: "Coupon not found" });
+    res.json({ success: true, data: doc });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.delete("/coupons/:id", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    if (!isMongoConnected()) return res.status(500).json({ success: false, message: "Database not connected" });
+    const db = getMongoDb();
+    const id = req.params.id;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { code: String(id).toUpperCase() };
+    await db.collection("coupons").deleteOne(filter);
+    res.json({ success: true, message: "Coupon deleted" });
   } catch (error) {
     next(error);
   }
@@ -1644,6 +1817,7 @@ adminRouter.post("/webhook/messages/:id/send-reminder", async (req, res, next) =
     next(error);
   }
 });
+
 
 // ── Day-Wise Clinic Timings (Mon–Sun) ─────────────────────────
 const DEFAULT_CLINIC_TIMINGS = [

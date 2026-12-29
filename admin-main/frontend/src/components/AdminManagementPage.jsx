@@ -10,6 +10,7 @@ const ALL_SYSTEM_PAGES = [
   { id: "Dashboard", label: "Dashboard", desc: "Overview metrics & quick operations", icon: "📊" },
   // { id: "WhatsApp Appointments", label: "WhatsApp Appointments", desc: "Patient chatbot bookings", icon: "💬" },
   { id: "Booked Appointment", label: "Booked Appointment", desc: "Live chat & bookings", icon: "📱" },
+  { id: "Coupons", label: "Coupons", desc: "Dynamic discount codes", icon: "🎟️" },
   { id: "Orders / Purchases", label: "Orders / Purchases", desc: "Store transactions & payment links", icon: "🛍️" },
   { id: "Corporate Inquiries", label: "Corporate Inquiries", desc: "Corporate gifting requests & bulk orders", icon: "🎁" },
   { id: "Donations", label: "Donations", desc: "Donor records, meals & 80G receipts", icon: "💖" },

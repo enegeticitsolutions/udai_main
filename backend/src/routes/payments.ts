@@ -943,8 +943,20 @@ async function webhookHandler(req: Request, res: Response) {
           await getMongoDb().collection("donations").updateMany(query, { $set: patch });
 
           if (query.$or.length > 0) {
+            const rawPaidPaise = entity.amount_paid ?? entity.amount ?? 0;
+            const paidOnlineRupees = rawPaidPaise > 0 ? Math.round(Number(rawPaidPaise) / 100) : 0;
+            const existingBooking =
+              (await getMongoDb().collection("webhookmessages").findOne(query)) ||
+              (await getMongoDb().collection("appointments").findOne(query));
+            const totalFee = Number(existingBooking?.feeCharged ?? existingBooking?.amount ?? paidOnlineRupees);
+            const isPartial = paidOnlineRupees > 0 && totalFee > paidOnlineRupees;
+            const offlineDueAmount = isPartial ? totalFee - paidOnlineRupees : 0;
+
             const apptPatch = {
-              paymentStatus: "paid",
+              paymentStatus: isPartial ? "partial" : "paid",
+              paidOnlineAmount: paidOnlineRupees > 0 ? paidOnlineRupees : totalFee,
+              offlineDueAmount,
+              offlinePaidAmount: 0,
               status: "confirmed",
               bookingStatus: "confirmed",
               razorpayPaymentId: paymentId,

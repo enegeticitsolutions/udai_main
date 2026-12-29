@@ -9,6 +9,7 @@ import { calculateAppointmentFee, normalizeAppointmentDate, saveMsg91Appointment
 import { getAvailableDates, getAvailableSlots, getDepartments, normalizeDepartment } from "../services/bookingService.js";
 import { getAllClinicHolidays, getClinicHolidayForDate } from "../models/ClinicHoliday.js";
 import { getAllClinicTimings } from "../models/ClinicTiming.js";
+import { getActiveCoupons, formatCouponsForWhatsApp, validateAndApplyCoupon, getAutoApplyDiscount } from "../models/Coupon.js";
 import { WebhookMessage } from "../models/WebhookMessage.js";
 import { connectMongoDb, getMongoDb, isMongoConnected } from "../lib/mongodb.js";
 import { msg91WebhookMiddleware } from "../whatsapp/webhookGuard.js";
@@ -1070,6 +1071,14 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
     const startDateFormatted = appointment.appointmentDate
       ? formatStartDateLabel(appointment.appointmentDate)
       : "";
+    const advanceAmount = Number(fee) > 1500 ? 1500 : Number(fee);
+    const offlineDueAmount = Math.max(0, Number(fee) - advanceAmount);
+    const paymentSummary = `Total Fee: ₹${fee} | Pay Now (Online Advance): ₹${advanceAmount} | Pay at Center: ₹${offlineDueAmount}`;
+    const paymentBreakdownText = [
+      `• Total Package Fee: ₹${fee}`,
+      `• Pay Now (Online Advance): ₹${advanceAmount}`,
+      `• Balance Payable at Center: ₹${offlineDueAmount}`,
+    ].join("\n");
 
     res.status(200).json({
       success: true,
@@ -1077,6 +1086,10 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
       bookingId: appointment.bookingId,
       fee: fee,
       total_amount: fee,
+      advance_amount: advanceAmount,
+      offline_due_amount: offlineDueAmount,
+      payment_summary: paymentSummary,
+      payment_breakdown_text: paymentBreakdownText,
       total_sessions: appointment.totalSessions || 1,
       per_session_price: perSessionPrice,
       start_date: startDateFormatted,
@@ -1089,6 +1102,9 @@ msg91BookingRouter.post(["/", "/booking"], async (req, res) => {
         paymentLinkId,
         fee,
         total_amount: fee,
+        advance_amount: advanceAmount,
+        offline_due_amount: offlineDueAmount,
+        payment_summary: paymentSummary,
         total_sessions: appointment.totalSessions || 1,
         per_session_price: perSessionPrice,
         start_date: startDateFormatted,
@@ -1183,24 +1199,55 @@ msg91BookingRouter.all("/calculate-fee", async (req, res) => {
         const totalSessions = pmsLookup.allSlots.length;
         const customFee = Number(pmsLookup.primaryDoc.session_fee ?? pmsLookup.primaryDoc.sessionFee ?? 0);
         const perSessionPrice = customFee > 0 ? customFee : 1500;
-        const amount = perSessionPrice * totalSessions;
-        console.log(`[calculate-fee] Prescribed schedule for ${cleanPhone}: ${totalSessions} × ₹${perSessionPrice} = ₹${amount}`);
+        const grossAmount = perSessionPrice * totalSessions;
+        const autoDisc = await getAutoApplyDiscount(grossAmount, totalSessions);
+        const amount = autoDisc.finalAmount;
+        const advanceAmount = amount > 1500 ? 1500 : amount;
+        const offlineDueAmount = Math.max(0, amount - advanceAmount);
+        const discountNote = autoDisc.applied ? ` (Discount: -₹${autoDisc.discountAmount} ${autoDisc.couponCode})` : "";
+        const paymentSummary = `Total Fee: ₹${amount}${discountNote} | Pay Now (Online Advance): ₹${advanceAmount} | Pay at Center: ₹${offlineDueAmount}`;
+        const paymentBreakdownText = autoDisc.applied
+          ? [
+              `• Original Fee: ₹${grossAmount}`,
+              `• Discount Applied (${autoDisc.couponCode}): -₹${autoDisc.discountAmount}`,
+              `• Total Package Fee: ₹${amount}`,
+              `• Pay Now (Online Advance): ₹${advanceAmount}`,
+              `• Balance Payable at Center: ₹${offlineDueAmount}`,
+            ].join("\n")
+          : [
+              `• Total Package Fee: ₹${amount}`,
+              `• Pay Now (Online Advance): ₹${advanceAmount}`,
+              `• Balance Payable at Center: ₹${offlineDueAmount}`,
+            ].join("\n");
         return res.json({
           success: true,
           amount,
+          original_amount: grossAmount,
+          discount_amount: autoDisc.discountAmount,
+          coupon_code: autoDisc.couponCode,
           totalSessions,
           total_sessions: totalSessions,
           feeCharged: amount,
           fee: amount,
           total_amount: amount,
+          advance_amount: advanceAmount,
+          offline_due_amount: offlineDueAmount,
+          payment_summary: paymentSummary,
+          payment_breakdown_text: paymentBreakdownText,
           per_session_price: perSessionPrice,
           sessions: totalSessions,
           data: {
             amount,
+            original_amount: grossAmount,
+            discount_amount: autoDisc.discountAmount,
+            coupon_code: autoDisc.couponCode,
             totalSessions,
             total_sessions: totalSessions,
             feeCharged: amount,
             total_amount: amount,
+            advance_amount: advanceAmount,
+            offline_due_amount: offlineDueAmount,
+            payment_summary: paymentSummary,
             per_session_price: perSessionPrice,
           },
         });
@@ -1803,7 +1850,28 @@ msg91BookingRouter.all(["/check-patient-status", "/msg91/check-patient-status"],
       console.log(`--> MSG91 HIT: Status Code sent: 200 OK for phone=${cleanPhone} (Frequent/routine patient: "${exactDbName}", Therapy: "${therapyName}", Upcoming: "${upcomingDates}")`);
       const customFee = Number(pmsLookup.primaryDoc?.session_fee ?? pmsLookup.primaryDoc?.sessionFee ?? 0);
       const effectiveFee = customFee > 0 ? customFee : 1500;
-      const estimatedTotalAmount = totalPrescribed * effectiveFee;
+      const grossTotalAmount = totalPrescribed * effectiveFee;
+      const autoDisc = await getAutoApplyDiscount(grossTotalAmount, totalPrescribed);
+      const estimatedTotalAmount = autoDisc.finalAmount;
+      const advanceAmount = estimatedTotalAmount > 1500 ? 1500 : estimatedTotalAmount;
+      const offlineDueAmount = Math.max(0, estimatedTotalAmount - advanceAmount);
+      const discountNote = autoDisc.applied ? ` (Discount: -₹${autoDisc.discountAmount} ${autoDisc.couponCode})` : "";
+      const paymentSummary = `Total Fee: ₹${estimatedTotalAmount}${discountNote} | Pay Now (Online Advance): ₹${advanceAmount} | Pay at Center: ₹${offlineDueAmount}`;
+      const paymentBreakdownText = autoDisc.applied
+        ? [
+            `• Original Fee: ₹${grossTotalAmount}`,
+            `• Discount Applied (${autoDisc.couponCode}): -₹${autoDisc.discountAmount}`,
+            `• Total Package Fee: ₹${estimatedTotalAmount}`,
+            `• Pay Now (Online Advance): ₹${advanceAmount}`,
+            `• Balance Payable at Center: ₹${offlineDueAmount}`,
+          ].join("\n")
+        : [
+            `• Total Package Fee: ₹${estimatedTotalAmount}`,
+            `• Pay Now (Online Advance): ₹${advanceAmount}`,
+            `• Balance Payable at Center: ₹${offlineDueAmount}`,
+          ].join("\n");
+      const activeCouponsList = await getActiveCoupons();
+      const couponsText = formatCouponsForWhatsApp(activeCouponsList);
 
       return res.status(200).json({
         success: true,
@@ -1831,7 +1899,16 @@ msg91BookingRouter.all(["/check-patient-status", "/msg91/check-patient-status"],
         totalPrescribed: totalPrescribed,
         session_fee: effectiveFee,
         per_session_fee: effectiveFee,
+        original_amount: grossTotalAmount,
+        discount_amount: autoDisc.discountAmount,
+        coupon_code: autoDisc.couponCode,
         total_amount: estimatedTotalAmount,
+        advance_amount: advanceAmount,
+        offline_due_amount: offlineDueAmount,
+        payment_summary: paymentSummary,
+        payment_breakdown_text: paymentBreakdownText,
+        active_coupons: activeCouponsList,
+        coupons_text: couponsText,
         upcoming_dates: upcomingDates,
         status: "returning",
         phone: cleanPhone,
@@ -2757,6 +2834,84 @@ msg91BookingRouter.get(
   ["/custom-slots-handler", "/api/msg91/custom-slots-handler", "/msg91/custom-slots-handler"],
   handleCustomSlots
 );
+
+/**
+ * GET / POST /api/msg91/coupons
+ * Returns currently enabled & non-expired coupons created by Admin for WhatsApp display.
+ */
+const handleListCoupons = async (_req: any, res: any, next: any) => {
+  try {
+    const coupons = await getActiveCoupons();
+    const couponsText = formatCouponsForWhatsApp(coupons);
+    res.status(200).json({
+      success: true,
+      count: coupons.length,
+      coupons_text: couponsText || "No active coupons available right now.",
+      data: coupons,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+msg91BookingRouter.get("/coupons", handleListCoupons);
+msg91BookingRouter.post("/coupons", handleListCoupons);
+
+/**
+ * POST /api/msg91/apply-coupon
+ * Dynamically validates an admin-created coupon code against current total_amount.
+ */
+msg91BookingRouter.post("/apply-coupon", async (req, res, next) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, any>;
+    const couponCode = String(
+      body.coupon_code || body.couponCode || body.code || body.coupon || req.query?.code || ""
+    ).trim();
+    const rawTotal = Number(body.total_amount ?? body.totalAmount ?? body.amount ?? 0);
+
+    let baseTotal = rawTotal;
+    let sessionCount = Number(body.total_sessions ?? body.totalSessions ?? body.sessions ?? 1);
+    if (!baseTotal && (body.phone || body.phoneNumber || body.customerNumber)) {
+      const digits = String(body.phone || body.phoneNumber || body.customerNumber).replace(/\D/g, "").slice(-10);
+      if (digits.length === 10) {
+        const db = isMongoConnected() ? getMongoDb() : mongoose.connection.db;
+        const pmsLookup = await lookupPmsChildSchedule(db, digits);
+        if (pmsLookup?.primaryDoc && pmsLookup.allSlots.length > 0) {
+          const customFee = Number(pmsLookup.primaryDoc.session_fee ?? pmsLookup.primaryDoc.sessionFee ?? 0);
+          sessionCount = pmsLookup.allSlots.length;
+          baseTotal = sessionCount * (customFee > 0 ? customFee : 1500);
+        }
+      }
+    }
+
+    const result = await validateAndApplyCoupon(couponCode, baseTotal, sessionCount);
+    const advanceAmount = result.finalAmount > 1500 ? 1500 : result.finalAmount;
+    const offlineDueAmount = Math.max(0, result.finalAmount - advanceAmount);
+
+    return res.status(200).json({
+      success: result.valid,
+      valid: result.valid,
+      message: result.message,
+      coupon_code: result.coupon?.code || couponCode.toUpperCase(),
+      original_amount: baseTotal,
+      discount_amount: result.discountAmount,
+      total_amount: result.finalAmount,
+      advance_amount: advanceAmount,
+      offline_due_amount: offlineDueAmount,
+      payment_summary: `Total Fee: ₹${result.finalAmount} (Discount: -₹${result.discountAmount}) | Pay Now: ₹${advanceAmount} | Pay at Center: ₹${offlineDueAmount}`,
+      data: {
+        valid: result.valid,
+        coupon_code: result.coupon?.code || couponCode.toUpperCase(),
+        original_amount: baseTotal,
+        discount_amount: result.discountAmount,
+        total_amount: result.finalAmount,
+        advance_amount: advanceAmount,
+        offline_due_amount: offlineDueAmount,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 
 export default msg91BookingRouter;
 

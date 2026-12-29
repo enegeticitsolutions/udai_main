@@ -492,6 +492,33 @@ export default function WhatsAppMessagesPage() {
     }
   };
 
+  // 1c. Collect Remaining Offline Balance
+  const handleCollectOffline = async (msg) => {
+    setOpenMenuId(null);
+    const targetId = msg._id || msg.id;
+    if (!targetId) return;
+    const dueAmt = Number(msg.offlineDueAmount ?? Math.max(0, (msg.feeCharged ?? msg.amount ?? 0) - (msg.paidOnlineAmount ?? 0) - (msg.offlinePaidAmount ?? 0)));
+    try {
+      setIsUpdating(true);
+      const res = await fetch(`/api/admin/webhook/messages/${targetId}/collect-offline`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ collectedAmount: dueAmt, paymentMode: "offline" }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.success) throw new Error(json?.message || "Failed to record offline payment");
+      if (json.data) {
+        setMessages((prev) => prev.map((m) => ((m._id || m.id) === targetId ? json.data : m)));
+        if (detailsItem && (detailsItem._id || detailsItem.id) === targetId) setDetailsItem(json.data);
+      }
+      showToast(`Offline balance ₹${dueAmt} collected! ✓`);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
   // 2. Reschedule handler (supports both full booking & individual session index)
   const handleOpenReschedule = (msg, sessionIdx = null) => {
     const raw = msg.rawData || {};
@@ -1238,6 +1265,15 @@ export default function WhatsAppMessagesPage() {
 
                 const ageVal = field("age", "child_age", "patientAge");
                 const hasAge = ageVal !== "—" && ageVal !== "0";
+                const paidOnline = Number(msg.paidOnlineAmount ?? raw.paidOnlineAmount ?? 0);
+                const offlinePaid = Number(msg.offlinePaidAmount ?? raw.offlinePaidAmount ?? 0);
+                const offlineDue = Number(
+                  msg.offlineDueAmount !== undefined
+                    ? msg.offlineDueAmount
+                    : pStatus === "partial"
+                    ? Math.max(0, feeCharged - paidOnline - offlinePaid)
+                    : 0
+                );
 
                 const last10Phone = String(phone || "").replace(/\D/g, "").slice(-10);
                 const childWallet = last10Phone.length === 10 ? walletsMap[last10Phone] : null;
@@ -1398,38 +1434,49 @@ export default function WhatsAppMessagesPage() {
                     {/* ── Fee & Payment Status ── */}
                     <td style={{ ...tdStyle, textAlign: "center", fontWeight: 700, color: "#0f172a", fontSize: 12.5 }}>
                       <div>₹{feeCharged}</div>
-                      <div
-                        style={{
-                          marginTop: 3,
-                          display: "inline-block",
-                          padding: "1px 6px",
-                          borderRadius: 999,
-                          fontSize: 10,
-                          fontWeight: 700,
-                          background: isPaid
-                            ? "#dcfce7"
+                      {pStatus === "partial" || offlineDue > 0 ? (
+                        <div style={{ marginTop: 3, display: "flex", flexDirection: "column", gap: 2, alignItems: "center" }}>
+                          <span style={{ padding: "1px 6px", borderRadius: 999, fontSize: 9.5, fontWeight: 700, background: "#dbeafe", color: "#1d4ed8" }}>
+                            ₹{paidOnline} Online
+                          </span>
+                          <span style={{ padding: "1px 6px", borderRadius: 999, fontSize: 9.5, fontWeight: 700, background: "#fef3c7", color: "#b45309" }}>
+                            ₹{offlineDue} Due (Offline)
+                          </span>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            marginTop: 3,
+                            display: "inline-block",
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            fontSize: 10,
+                            fontWeight: 700,
+                            background: isPaid
+                              ? "#dcfce7"
+                              : pStatus === "refunded"
+                              ? "#ede9fe"
+                              : pStatus === "failed" || pStatus === "cancelled"
+                              ? "#fee2e2"
+                              : "#fef3c7",
+                            color: isPaid
+                              ? "#15803d"
+                              : pStatus === "refunded"
+                              ? "#6d28d9"
+                              : pStatus === "failed" || pStatus === "cancelled"
+                              ? "#b91c1c"
+                              : "#b45309",
+                          }}
+                        >
+                          {isPaid
+                            ? "✓ Paid"
                             : pStatus === "refunded"
-                            ? "#ede9fe"
+                            ? "💸 Refunded"
                             : pStatus === "failed" || pStatus === "cancelled"
-                            ? "#fee2e2"
-                            : "#fef3c7",
-                          color: isPaid
-                            ? "#15803d"
-                            : pStatus === "refunded"
-                            ? "#6d28d9"
-                            : pStatus === "failed" || pStatus === "cancelled"
-                            ? "#b91c1c"
-                            : "#b45309",
-                        }}
-                      >
-                        {isPaid
-                          ? "✓ Paid"
-                          : pStatus === "refunded"
-                          ? "💸 Refunded"
-                          : pStatus === "failed" || pStatus === "cancelled"
-                          ? "✕ Failed"
-                          : "⏳ Pending"}
-                      </div>
+                            ? "✕ Failed"
+                            : "⏳ Pending"}
+                        </div>
+                      )}
                     </td>
 
                     {/* ── Schedule (Full Checklist inside 3-dot -> View Details) ── */}
@@ -1550,8 +1597,19 @@ export default function WhatsAppMessagesPage() {
                             <span style={{ fontSize: 14 }}>ℹ️</span> View Details
                           </button>
 
-                          {/* Mark as Paid (if not already paid) */}
-                          {!isPaid && (
+                          {/* Mark as Paid / Collect Offline Due */}
+                          {offlineDue > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleCollectOffline(msg)}
+                              style={{ ...menuItemStyle, color: "#047857", fontWeight: 700 }}
+                              onMouseEnter={(e) => (e.currentTarget.style.background = "#ecfdf5")}
+                              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                            >
+                              <span style={{ fontSize: 14 }}>💵</span> Collect Offline Due (₹{offlineDue})
+                            </button>
+                          )}
+                          {!isPaid && offlineDue === 0 && (
                             <button
                               type="button"
                               onClick={() => handleMarkAsPaid(msg)}
@@ -2013,23 +2071,31 @@ export default function WhatsAppMessagesPage() {
                 ? rawDetailsParent
                 : schedFallback?.parent_name || "—";
               return (
-            <div style={{ display: "grid", gap: 10, fontSize: 13, color: "#334155" }}>
-              <div><strong>Child Name:</strong> {resolvedModalChild}</div>
-              <div><strong>Parent Name:</strong> {resolvedModalParent}</div>
-              <div><strong>Phone Number:</strong> {rawDetailsPhone || "—"}</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px 14px", fontSize: 12.5, color: "#334155", background: "#f8fafc", padding: 12, borderRadius: 8, border: "1px solid #e2e8f0" }}>
+              <div><strong>Child:</strong> {resolvedModalChild}</div>
+              <div><strong>Parent:</strong> {resolvedModalParent}</div>
+              <div><strong>Phone:</strong> {rawDetailsPhone || "—"}</div>
               <div><strong>Age:</strong> {detailsItem.age || detailsItem.rawData?.age || "—"}</div>
-              <div><strong>First-Time Session:</strong> {detailsItem.firstSession || detailsItem.rawData?.firstSession || "—"}</div>
-              <div><strong>Appointment Slot:</strong> {detailsItem.appointmentDate || detailsItem.rawData?.appointmentDate || "—"} {detailsItem.appointmentTime || detailsItem.rawData?.appointmentTime || ""}</div>
-              <div><strong>Assigned Therapist:</strong> {detailsItem.assignedTherapist || detailsItem.rawData?.assignedTherapist || "—"}</div>
-              <div><strong>Service / Department:</strong> {normalizeDepartmentDisplay(detailsItem.department || detailsItem.rawData?.department || "—")}</div>
-              <div><strong>Problem / Concern:</strong> {detailsItem.concern || detailsItem.rawData?.concern || "—"}</div>
-              <div><strong>Session Frequency:</strong> {detailsItem.session_frequency || detailsItem.rawData?.session_frequency || "Single Session"}</div>
-              <div><strong>Total Sessions:</strong> {detailsItem.totalSessions ?? detailsItem.rawData?.totalSessions ?? 1}</div>
-              <div><strong>Fee Charged:</strong> ₹{detailsItem.feeCharged ?? detailsItem.amount ?? detailsItem.rawData?.feeCharged ?? detailsItem.rawData?.amount ?? 0}</div>
-              <div><strong>Ticket / Transaction ID:</strong> {detailsItem.transactionId || detailsItem.rawData?.requestId || detailsItem.rawData?.uuid || detailsItem._id || "—"}</div>
-              <div><strong>Payment Status:</strong> {detailsItem.paymentStatus || detailsItem.rawData?.paymentStatus || "—"}</div>
-              <div><strong>Booking Status:</strong> {detailsItem.status || "confirmed"}</div>
-              <div><strong>Received At:</strong> {formatTime(detailsItem.receivedAt)}</div>
+              <div style={{ gridColumn: "1 / -1" }}><strong>Service:</strong> {normalizeDepartmentDisplay(detailsItem.department || detailsItem.rawData?.department || "—")}</div>
+              <div style={{ gridColumn: "1 / -1" }}><strong>Therapist:</strong> {detailsItem.assignedTherapist || detailsItem.rawData?.assignedTherapist || "—"}</div>
+              <div><strong>Total Fee:</strong> ₹{detailsItem.feeCharged ?? detailsItem.amount ?? detailsItem.rawData?.feeCharged ?? detailsItem.rawData?.amount ?? 0}</div>
+              <div><strong>Sessions:</strong> {detailsItem.totalSessions ?? detailsItem.rawData?.totalSessions ?? 1}</div>
+              <div style={{ gridColumn: "1 / -1" }}><strong>Problem:</strong> {detailsItem.concern || detailsItem.rawData?.concern || "—"}</div>
+              {(Number(detailsItem.paidOnlineAmount || 0) > 0 || Number(detailsItem.offlineDueAmount || 0) > 0) && (
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <strong>Split Payment:</strong>{" "}
+                  <span style={{ color: "#1d4ed8", fontWeight: 700 }}>₹{Number(detailsItem.paidOnlineAmount || 0)} Online Paid</span>
+                  {Number(detailsItem.offlinePaidAmount || 0) > 0 && (
+                    <span style={{ color: "#15803d", fontWeight: 700 }}> • ₹{Number(detailsItem.offlinePaidAmount || 0)} Offline Paid</span>
+                  )}
+                  {Number(detailsItem.offlineDueAmount || 0) > 0 && (
+                    <span style={{ color: "#b45309", fontWeight: 700 }}> • ₹{Number(detailsItem.offlineDueAmount || 0)} Offline Due</span>
+                  )}
+                </div>
+              )}
+              <div style={{ gridColumn: "1 / -1", fontSize: 11.5, color: "#64748b" }}>
+                <strong>Booked At:</strong> {formatTime(detailsItem.receivedAt)} • <strong>ID:</strong> {detailsItem.transactionId || detailsItem.bookingId || detailsItem._id || "—"}
+              </div>
             </div>
               );
             })()}
@@ -2071,19 +2137,31 @@ export default function WhatsAppMessagesPage() {
               };
 
               return (
-                <div style={{ marginTop: 14, padding: 12, borderRadius: 8, background: isModalCancelled ? "#fef2f2" : "#f8fafc", border: isModalCancelled ? "1px solid #fecaca" : "1px solid #e2e8f0", display: "grid", gap: 10 }}>
+                <div style={{ marginTop: 12, padding: 12, borderRadius: 8, background: isModalCancelled ? "#fef2f2" : "#f8fafc", border: isModalCancelled ? "1px solid #fecaca" : "1px solid #e2e8f0", display: "grid", gap: 10 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                    <strong style={{ fontSize: 12.5, color: "#1e293b" }}>🛡️ Admin Booking &amp; Payment Controls</strong>
-                    {isModalCancelled && (
-                      <button
-                        type="button"
-                        disabled={isUpdating}
-                        onClick={() => applyAdminUpdate({ status: "confirmed", bookingStatus: "confirmed" }, "Booking restored to Confirmed!")}
-                        style={{ padding: "5px 10px", borderRadius: 6, border: "none", background: "#16a34a", color: "#fff", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}
-                      >
-                        ↻ Revert / Restore Booking
-                      </button>
-                    )}
+                    <strong style={{ fontSize: 12.5, color: "#1e293b" }}>Booking &amp; Payment Status</strong>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {Number(detailsItem.offlineDueAmount || 0) > 0 && (
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => handleCollectOffline(detailsItem)}
+                          style={{ padding: "5px 10px", borderRadius: 6, border: "none", background: "#047857", color: "#fff", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}
+                        >
+                          💵 Collect Offline Due (₹{Number(detailsItem.offlineDueAmount)})
+                        </button>
+                      )}
+                      {isModalCancelled && (
+                        <button
+                          type="button"
+                          disabled={isUpdating}
+                          onClick={() => applyAdminUpdate({ status: "confirmed", bookingStatus: "confirmed" }, "Booking restored to Confirmed!")}
+                          style={{ padding: "5px 10px", borderRadius: 6, border: "none", background: "#16a34a", color: "#fff", fontSize: 11.5, fontWeight: 700, cursor: "pointer" }}
+                        >
+                          ↻ Restore Booking
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
@@ -2111,30 +2189,12 @@ export default function WhatsAppMessagesPage() {
                         style={{ ...inputStyle, padding: "6px 8px", fontSize: 12, background: "#fff" }}
                       >
                         <option value="pending">Pending</option>
+                        <option value="partial">Partial (Online + Offline Due)</option>
                         <option value="completed">Paid / Completed</option>
                         <option value="refunded">Refunded</option>
                       </select>
                     </div>
                   </div>
-
-                  <input
-                    type="text"
-                    placeholder="Optional reason / audit note (e.g. Parent called to restore)"
-                    value={statusReasonNote}
-                    onChange={(e) => setStatusReasonNote(e.target.value)}
-                    style={{ ...inputStyle, padding: "6px 8px", fontSize: 11.5, background: "#fff" }}
-                  />
-
-                  {Array.isArray(detailsItem.auditLog) && detailsItem.auditLog.length > 0 && (
-                    <div style={{ fontSize: 11, color: "#64748b", borderTop: "1px solid #e2e8f0", paddingTop: 6 }}>
-                      <strong>Recent Changes:</strong>{" "}
-                      {detailsItem.auditLog.slice(-2).reverse().map((a, idx) => (
-                        <span key={idx} style={{ display: "block" }}>
-                          • {a.action}{a.note ? ` — "${a.note}"` : ""}
-                        </span>
-                      ))}
-                    </div>
-                  )}
                 </div>
               );
             })()}

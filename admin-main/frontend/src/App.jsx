@@ -50,6 +50,7 @@ import EventsPage from "./components/EventsPage";
 import AppointmentsPage from "./components/AppointmentsPage";
 import WhatsAppBookingsPage from "./components/WhatsAppBookingsPage";
 import WhatsAppMessagesPage from "./components/WhatsAppMessagesPage";
+import CouponsPage from "./components/CouponsPage";
 import AvailabilityManagerPage, { getTherapistShiftWindow } from "./components/AvailabilityManagerPage";
 import ClinicTimingsPanel from "./components/ClinicTimingsPanel";
 import HolidayLeaveManagerPanel from "./components/HolidayLeaveManagerPanel";
@@ -94,6 +95,7 @@ const roleSections = {
     "Holidays & Leave",
     "Recurring Slots",
     "Hold for School",
+    "Coupons",
     "Products",
     "Career Management",
     "Upcoming Events",
@@ -118,6 +120,7 @@ const roleSections = {
     "Holidays & Leave",
     "Recurring Slots",
     "Hold for School",
+    "Coupons",
     "Products",
     "Career Management",
     "Upcoming Events",
@@ -2164,6 +2167,8 @@ export default function App() {
       //   return <WhatsAppBookingsPage bookings={whatsappBookings} />;
       case "Booked Appointment":
         return <WhatsAppMessagesPage />;
+      case "Coupons":
+        return <CouponsPage />;
       case "Subscribe":
         return (
           <SubscribersPage
