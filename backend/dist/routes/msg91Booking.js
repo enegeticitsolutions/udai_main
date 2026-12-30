@@ -305,7 +305,7 @@ export function formatRoutineSummary(slots, defaultTherapy = "Therapy") {
         // Chronologically by start_time
         return parseTimeToMinutes(a.start_time) - parseTimeToMinutes(b.start_time);
     });
-    // Format each session: • [Day (DD MMM YYYY)]: [Start Time] - [End Time] - [Session Name]
+    // Format each session as a clean mobile-friendly card/box block
     const entries = normalized.map((s) => {
         let dateLabel = "";
         if (s.date && /^\d{4}-\d{2}-\d{2}$/.test(s.date)) {
@@ -321,11 +321,12 @@ export function formatRoutineSummary(slots, defaultTherapy = "Therapy") {
         const dayLabel = s.day && dateLabel ? `${s.day} (${dateLabel})` : s.day || dateLabel || s.date;
         const startFormatted = formatTime12Hour(s.start_time);
         const endFormatted = formatTime12Hour(s.end_time);
+        const timeRange = endFormatted ? `${startFormatted} - ${endFormatted}` : startFormatted;
         const sessionFormatted = cleanSessionName(s.therapy_name);
-        return `• ${dayLabel}: ${startFormatted} - ${endFormatted} - ${sessionFormatted}`;
+        return `┌ *${dayLabel}*\n│ ⏰ ${timeRange}\n└ 🏥 ${sessionFormatted}`;
     });
-    // Separate each entry with a newline
-    return entries.join("\n");
+    // Separate each session block clearly on mobile screens
+    return entries.join("\n──────────\n\n");
 }
 /**
  * Auto-detect chosen department from recent WhatsApp messages in db.collection("webhookmessages")
@@ -434,6 +435,56 @@ const handleDates = async (req, res, next) => {
 };
 msg91BookingRouter.get("/dates", handleDates);
 msg91BookingRouter.post("/dates", handleDates);
+const handleWeeks = async (req, res) => {
+    try {
+        const rawPhone = String(req.query?.phone || req.body?.phone || "").trim();
+        const cleanPhone = rawPhone ? rawPhone.replace(/\D/g, "").slice(-10) : "";
+        const [allHolidays, allTimings] = await Promise.all([
+            getAllClinicHolidays(),
+            getAllClinicTimings("clinic"),
+        ]);
+        const closedDateSet = new Set(allHolidays.filter((h) => h.isActive !== false).map((h) => String(h.date).trim()));
+        const closedDayNames = new Set(allTimings
+            .filter((t) => t.isOpen === false)
+            .map((t) => String(t.dayOfWeek || "").trim().toLowerCase()));
+        let prescribedSlots;
+        if (cleanPhone.length === 10) {
+            const db = getMongoDb();
+            const [pmsLookup, recurringChild] = await Promise.all([
+                lookupPmsChildSchedule(db, cleanPhone),
+                db
+                    .collection("childSchedules")
+                    .findOne({ parent_phone: { $regex: cleanPhone }, status: { $regex: /^active$/i } })
+                    .catch(() => null),
+            ]);
+            const combined = [
+                ...(Array.isArray(pmsLookup?.allSlots) ? pmsLookup.allSlots : []),
+                ...(Array.isArray(recurringChild?.recurring_slots) ? recurringChild.recurring_slots : []),
+            ];
+            if (combined.length > 0) {
+                prescribedSlots = combined;
+            }
+        }
+        const weeks = buildCalendarWeeks(closedDateSet, closedDayNames, prescribedSlots);
+        const rows = weeks.map((w) => ({
+            id: w.id,
+            title: w.title,
+            description: w.description,
+        }));
+        return res.status(200).json({
+            success: true,
+            weeks,
+            rows,
+            sections: [{ title: "Select Week", rows }],
+        });
+    }
+    catch (err) {
+        console.error("[GET /weeks] Error:", err?.message || err);
+        return res.status(500).json({ success: false, message: "Failed to load weeks" });
+    }
+};
+msg91BookingRouter.get(["/weeks", "/api/msg91/weeks", "/msg91/weeks"], handleWeeks);
+msg91BookingRouter.post(["/weeks", "/api/msg91/weeks", "/msg91/weeks"], handleWeeks);
 /**
  * Helper to parse time string (24-hour "HH:mm" or 12-hour "hh:mm AM/PM") into total minutes from midnight.
  */
@@ -1675,11 +1726,20 @@ msg91BookingRouter.all(["/check-patient-status", "/msg91/check-patient-status"],
             const closedDayNames = new Set(allTimings
                 .filter((t) => t.isOpen === false)
                 .map((t) => String(t.dayOfWeek || "").trim().toLowerCase()));
-            const slotsWithOpenDates = allCombinedSlots.map((s) => {
-                const dayStr = String(s.day_of_week || s.day || s.dayName || "").trim();
-                const openDate = dayStr ? getNextOpenDateForDay(dayStr, closedDateSet, closedDayNames) : "";
-                return { ...s, date: openDate || s.date || "" };
-            });
+            const weekParam = String(req.query?.week || req.body?.week || "").trim();
+            const parsedWeek = parseWeekRange(weekParam);
+            let slotsWithOpenDates;
+            if (parsedWeek) {
+                slotsWithOpenDates = filterSlotsForWeekRange(allCombinedSlots, parsedWeek.startDate, parsedWeek.endDate, closedDateSet, closedDayNames);
+                totalPrescribed = slotsWithOpenDates.length;
+            }
+            else {
+                slotsWithOpenDates = allCombinedSlots.map((s) => {
+                    const dayStr = String(s.day_of_week || s.day || s.dayName || "").trim();
+                    const openDate = dayStr ? getNextOpenDateForDay(dayStr, closedDateSet, closedDayNames) : "";
+                    return { ...s, date: openDate || s.date || "" };
+                });
+            }
             routineSummary = formatRoutineSummary(slotsWithOpenDates, therapyName);
         }
         // Extract exact child name strictly from database row
@@ -2057,6 +2117,150 @@ function formatStartDateLabel(ymd) {
         timeZone: "Asia/Kolkata",
     }).format(dt);
 }
+function getIstNowParts() {
+    const now = new Date();
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(now);
+    const timeStr = new Intl.DateTimeFormat("en-GB", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: "Asia/Kolkata",
+    }).format(now);
+    const [h, m] = timeStr.split(":").map(Number);
+    const [yy, mm, dd] = todayIST.split("-").map(Number);
+    const utcMid = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    return {
+        todayIST,
+        nowMinsIST: (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0),
+        dayOfWeekIdx: utcMid.getUTCDay(), // 0=Sun..6=Sat
+    };
+}
+function addDaysYMD(ymd, delta) {
+    const [y, m, d] = ymd.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + delta, 12, 0, 0));
+    return dt.toISOString().slice(0, 10);
+}
+function formatShortDayMonth(ymd) {
+    const [y, m, d] = ymd.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+    return new Intl.DateTimeFormat("en-GB", {
+        day: "2-digit",
+        month: "short",
+        timeZone: "Asia/Kolkata",
+    }).format(dt);
+}
+function parseWeekRange(weekParam) {
+    const raw = String(weekParam || "").trim();
+    const m = raw.match(/^(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})$/);
+    if (!m)
+        return null;
+    if (m[1] > m[2])
+        return null;
+    return { startDate: m[1], endDate: m[2] };
+}
+function filterSlotsForWeekRange(slots, startDate, endDate, closedDateSet, closedDayNames) {
+    if (!Array.isArray(slots) || slots.length === 0)
+        return [];
+    const DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    const DAY_NORM = {
+        mon: "monday", monday: "monday",
+        tue: "tuesday", tues: "tuesday", tuesday: "tuesday",
+        wed: "wednesday", wednesday: "wednesday",
+        thu: "thursday", thur: "thursday", thurs: "thursday", thursday: "thursday",
+        fri: "friday", friday: "friday",
+        sat: "saturday", saturday: "saturday",
+        sun: "sunday", sunday: "sunday",
+    };
+    const { todayIST, nowMinsIST } = getIstNowParts();
+    const results = [];
+    let cur = startDate;
+    let guard = 0;
+    while (cur <= endDate && guard < 14) {
+        guard++;
+        if (cur >= todayIST && !closedDateSet.has(cur)) {
+            const [y, m, d] = cur.split("-").map(Number);
+            const dayName = DAY_NAMES[new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).getUTCDay()];
+            if (!closedDayNames.has(dayName)) {
+                for (const sl of slots) {
+                    const rawDay = String(sl.day_of_week || sl.day || sl.dayName || "").trim().toLowerCase();
+                    const normDay = DAY_NORM[rawDay] || rawDay;
+                    if (normDay !== dayName)
+                        continue;
+                    const st = String(sl.start_time || sl.time || "").trim();
+                    if (cur === todayIST && st && parseTimeToMinutes(st) <= nowMinsIST) {
+                        continue;
+                    }
+                    results.push({ ...sl, date: cur, day_of_week: dayName.charAt(0).toUpperCase() + dayName.slice(1) });
+                }
+            }
+        }
+        cur = addDaysYMD(cur, 1);
+    }
+    results.sort((a, b) => {
+        if (a.date !== b.date)
+            return a.date.localeCompare(b.date);
+        return parseTimeToMinutes(String(a.start_time || a.time || "")) - parseTimeToMinutes(String(b.start_time || b.time || ""));
+    });
+    return results;
+}
+function buildCalendarWeeks(closedDateSet, closedDayNames, prescribedSlots) {
+    const { todayIST, dayOfWeekIdx } = getIstNowParts();
+    const DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+    const weeks = [];
+    let nextMonday;
+    if (dayOfWeekIdx !== 0) {
+        // Today is Mon(1)..Sat(6)
+        const thisSaturday = addDaysYMD(todayIST, 6 - dayOfWeekIdx);
+        let hasRemainingOpen = false;
+        if (prescribedSlots && prescribedSlots.length > 0) {
+            hasRemainingOpen = filterSlotsForWeekRange(prescribedSlots, todayIST, thisSaturday, closedDateSet, closedDayNames).length > 0;
+        }
+        else {
+            let cur = todayIST;
+            while (cur <= thisSaturday) {
+                const [y, m, d] = cur.split("-").map(Number);
+                const dn = DAY_NAMES[new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).getUTCDay()];
+                if (!closedDayNames.has(dn) && !closedDateSet.has(cur)) {
+                    hasRemainingOpen = true;
+                    break;
+                }
+                cur = addDaysYMD(cur, 1);
+            }
+        }
+        if (hasRemainingOpen) {
+            weeks.push({
+                id: `${todayIST}_${thisSaturday}`,
+                title: "This Week",
+                description: `${formatShortDayMonth(todayIST)} – ${formatShortDayMonth(thisSaturday)} (Remaining Days)`,
+                startDate: todayIST,
+                endDate: thisSaturday,
+                isCurrentWeek: true,
+            });
+        }
+        nextMonday = addDaysYMD(thisSaturday, 2);
+    }
+    else {
+        // Today is Sunday -> start from tomorrow (Monday)
+        nextMonday = addDaysYMD(todayIST, 1);
+    }
+    const currentMonthPrefix = todayIST.slice(0, 7);
+    let curMon = nextMonday;
+    let idx = weeks.length > 0 ? 2 : 1;
+    while (weeks.length < 4 && (curMon.startsWith(currentMonthPrefix) || weeks.length < 3)) {
+        const curSat = addDaysYMD(curMon, 5);
+        weeks.push({
+            id: `${curMon}_${curSat}`,
+            title: `Week ${idx}`,
+            description: `${formatShortDayMonth(curMon)} – ${formatShortDayMonth(curSat)} (Full Week)`,
+            startDate: curMon,
+            endDate: curSat,
+            isCurrentWeek: false,
+        });
+        curMon = addDaysYMD(curMon, 7);
+        idx++;
+    }
+    return weeks;
+}
 /**
  * POST /api/msg91/custom-slots-handler & /msg91/custom-slots-handler
  *
@@ -2308,7 +2512,7 @@ async function handleCustomSlots(req, res) {
                 available_options: allSlots,
             });
         }
-        const requestedCount = parseInt(String(rawCount).trim(), 10);
+        let requestedCount = parseInt(String(rawCount).trim(), 10);
         if (isNaN(requestedCount) || requestedCount <= 0) {
             return res.status(400).json({
                 success: false,
@@ -2384,6 +2588,21 @@ async function handleCustomSlots(req, res) {
                 }
             }
         }
+        // 5.5 Optional Calendar Week filter (?week=YYYY-MM-DD_YYYY-MM-DD)
+        const [allHolidays, allTimings] = await Promise.all([
+            getAllClinicHolidays(),
+            getAllClinicTimings("clinic"),
+        ]);
+        const closedDateSet = new Set(allHolidays.filter((h) => h.isActive !== false).map((h) => String(h.date).trim()));
+        const closedDayNames = new Set(allTimings
+            .filter((t) => t.isOpen === false)
+            .map((t) => String(t.dayOfWeek || "").trim().toLowerCase()));
+        const weekParam = String(req.query?.week || body.week || nestedData.week || "").trim();
+        const parsedWeek = parseWeekRange(weekParam);
+        if (parsedWeek) {
+            finalizedSlots = filterSlotsForWeekRange(finalizedSlots, parsedWeek.startDate, parsedWeek.endDate, closedDateSet, closedDayNames);
+            requestedCount = finalizedSlots.length;
+        }
         // 6. Dynamic Pricing Calculation: use child's admin-configured session_fee if set, else fallback 1500
         const customFeePerSession = Number(scheduleDoc?.session_fee ?? scheduleDoc?.sessionFee ?? pmsLookup?.primaryDoc?.session_fee ?? 0);
         const effectivePerSessionFee = customFeePerSession > 0 ? customFeePerSession : 1500;
@@ -2392,6 +2611,9 @@ async function handleCustomSlots(req, res) {
         const walletBalance = Number(walletDoc?.balance || 0);
         const walletUsed = Math.min(walletBalance, grossPayable);
         const totalPayable = Math.max(0, grossPayable - walletUsed);
+        const advanceAmount = Math.min(1500, totalPayable);
+        const offlineDueAmount = Math.max(0, totalPayable - advanceAmount);
+        const paymentSummary = `Total Fee: ₹${totalPayable} | Pay Now (Online Advance): ₹${advanceAmount} | Pay at Center: ₹${offlineDueAmount}`;
         const routineSummary = formatRoutineSummary(finalizedSlots, department);
         const uniqueBookingId = `ROUTINE-${Date.now()}-${randomUUID().slice(0, 6).toUpperCase()}`;
         // If wallet covers 100% of grossPayable, deduct immediately
@@ -2463,20 +2685,12 @@ async function handleCustomSlots(req, res) {
         }
         // 8. Persist Booking Record to routineBookings and appointments collections
         const todayStr = new Date().toISOString().slice(0, 10);
-        const [allHolidays, allTimings] = await Promise.all([
-            getAllClinicHolidays(),
-            getAllClinicTimings("clinic"),
-        ]);
-        const closedDateSet = new Set(allHolidays.filter((h) => h.isActive !== false).map((h) => String(h.date).trim()));
-        const closedDayNames = new Set(allTimings
-            .filter((t) => t.isOpen === false)
-            .map((t) => String(t.dayOfWeek || "").trim().toLowerCase()));
         const sessionSchedule = finalizedSlots.map((s, idx) => ({
             sessionNumber: idx + 1,
             day: s.day_of_week,
             time: s.start_time,
             endTime: s.end_time || "",
-            date: getNextOpenDateForDay(s.day_of_week, closedDateSet, closedDayNames),
+            date: s.date || getNextOpenDateForDay(s.day_of_week, closedDateSet, closedDayNames),
             department: s.therapy_name || s.therapy_type || department,
             therapistName: s.therapist_name || therapistName,
             completed: false,
@@ -2592,6 +2806,9 @@ async function handleCustomSlots(req, res) {
             department: department,
             total_sessions: requestedCount,
             total_amount: totalPayable,
+            advance_amount: advanceAmount,
+            offline_due_amount: offlineDueAmount,
+            payment_summary: paymentSummary,
             routine_summary: routineSummary,
             payment_url: paymentUrl,
             payment_link_id: paymentLinkId,
@@ -2606,6 +2823,9 @@ async function handleCustomSlots(req, res) {
                 department: department,
                 total_sessions: requestedCount,
                 total_amount: totalPayable,
+                advance_amount: advanceAmount,
+                offline_due_amount: offlineDueAmount,
+                payment_summary: paymentSummary,
                 routine_summary: routineSummary,
                 payment_url: paymentUrl,
                 payment_link_id: paymentLinkId,

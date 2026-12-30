@@ -120,15 +120,33 @@ export default function WalkinBookingsPage() {
     return [...base, ...extras];
   }, [therapists]);
 
-  const filteredModalTherapists = useMemo(() => {
-    if (!modal?.department) return therapists;
-    const targetKey = normalizeDeptKey(modal.department);
-    const matched = therapists.filter((t) => {
+  const getTherapistsForDept = (dept) => {
+    if (!dept) return therapists;
+    const targetKey = normalizeDeptKey(dept);
+    const MULTI_DEPT_ROSTER = {
+      counselling: ["tanu", "harsimran", "sonia"],
+      special_ed: ["sonia", "shobha", "ranjana"],
+      "academic support": ["sonia", "shobha"],
+      ot: ["nikki", "harsimran"],
+      speech: ["sakshi", "atal"],
+      physio: ["divya", "durgesh", "vaishali"],
+    };
+    const rosterHints = MULTI_DEPT_ROSTER[targetKey] || [];
+    return therapists.filter((t) => {
       const tKey = normalizeDeptKey(t.department);
-      return tKey === targetKey || String(t.department || "").toLowerCase().includes(String(modal.department).toLowerCase());
+      const tName = String(t.name || "").toLowerCase();
+      return (
+        tKey === targetKey ||
+        String(t.department || "").toLowerCase().includes(String(dept).toLowerCase()) ||
+        rosterHints.some((hint) => tName.includes(hint))
+      );
     });
-    return matched;
-  }, [therapists, modal?.department]);
+  };
+
+  const filteredModalTherapists = useMemo(
+    () => getTherapistsForDept(modal?.department),
+    [therapists, modal?.department]
+  );
 
   const openNewModal = () => {
     const defaultDept = "Speech Therapy";
@@ -539,8 +557,7 @@ export default function WalkinBookingsPage() {
                     value={modal.department}
                     onChange={(e) => {
                       const nextDept = e.target.value;
-                      const nextKey = normalizeDeptKey(nextDept);
-                      const matching = therapists.filter((t) => normalizeDeptKey(t.department) === nextKey);
+                      const matching = getTherapistsForDept(nextDept);
                       setModal({
                         ...modal,
                         department: nextDept,
