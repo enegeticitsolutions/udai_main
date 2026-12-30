@@ -795,7 +795,7 @@ adminRouter.get("/webhook/messages", async (_req, res, next) => {
     await connectMongoDb();
     if (isMongoConnected()) {
       const db = getMongoDb();
-      const docs = await db.collection("webhookmessages").find({}).sort({ receivedAt: -1 }).toArray();
+      const docs = await db.collection("webhookmessages").find({ source: { $ne: "admin_urgent_walkin" } }).sort({ receivedAt: -1 }).toArray();
       const mapped = docs.map((doc) => ({
         ...doc,
         id: doc._id ? doc._id.toString() : String(doc.id ?? ""),
@@ -1261,7 +1261,14 @@ adminRouter.delete("/webhook/messages/:id", async (req, res, next) => {
     const db = getMongoDb();
     const id = req.params.id;
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { id };
+    const existingDoc = await db.collection("webhookmessages").findOne(filter);
     await db.collection("webhookmessages").deleteOne(filter);
+    if (existingDoc?.bookingId) {
+      await Promise.all([
+        db.collection("appointments").deleteMany({ bookingId: existingDoc.bookingId }),
+        db.collection("routineBookings").deleteMany({ bookingId: existingDoc.bookingId }),
+      ]);
+    }
     res.json({ success: true, message: "Record deleted successfully" });
   } catch (error) {
     next(error);
@@ -1281,21 +1288,20 @@ adminRouter.get("/wallets", async (_req, res, next) => {
   }
 });
 
-// ── Live Free Slots Lookup for Admin Reschedule Modal ───────────────────────
-adminRouter.get("/availability/free-slots", async (req, res, next) => {
+// ── Daily Slot Board (Booked vs Free Slots by Date & Time) ──────────────────
+adminRouter.get("/availability/daily-board", async (req, res, next) => {
   try {
     await connectMongoDb();
     const date = String(req.query.date || "").trim();
-    const therapist = String(req.query.therapist || "").trim();
+    const timeFilter = String(req.query.time || "").trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
       return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
     }
     const db = isMongoConnected() ? getMongoDb() : null;
     if (!db) {
-      return res.json({ success: true, closed: false, slots: [] });
+      return res.json({ success: true, closed: false, candidateTimes: [], therapists: [], summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 } });
     }
 
-    // 1. Check active clinicHolidays
     const holiday = await db.collection("clinicholidays").findOne({
       date,
       isActive: { $ne: false },
@@ -1305,11 +1311,12 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
         success: true,
         closed: true,
         reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
-        slots: [],
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
       });
     }
 
-    // 2. Determine day of week & clinic timings
     const [yy, mm, dd] = date.split("-").map(Number);
     const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
     const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -1325,7 +1332,9 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
         success: true,
         closed: true,
         reason: `Clinic is closed on ${dayOfWeek}`,
-        slots: [],
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
       });
     }
 
@@ -1357,7 +1366,6 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
       cur += duration;
     }
 
-    // Filter past IST slots if date is today
     const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
     const istTimeParts = new Intl.DateTimeFormat("en-GB", {
       hour: "2-digit",
@@ -1368,55 +1376,434 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
     const [istH, istM] = istTimeParts.split(":").map(Number);
     const nowMinsIST = istH * 60 + istM;
 
-    // 3. Check occupied times for selected therapist (or general) across appointments & childSchedules
     const normT = (name) =>
       String(name || "")
         .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
         .trim()
         .toLowerCase();
-    const targetNorm = normT(therapist);
-    const busySet = new Set();
+
+    const activeTherapists = await db
+      .collection("therapists")
+      .find({ isActive: { $ne: false } })
+      .sort({ name: 1 })
+      .toArray();
 
     const activeAppts = await db
       .collection("appointments")
       .find({
         appointmentDate: date,
-        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
       })
       .toArray();
+
+    // Also pull confirmed bookings & individual sessions for this date from webhookmessages and walkinbookings
+    const confirmedWebhooks = await db
+      .collection("webhookmessages")
+      .find({
+        source: { $ne: "admin_urgent_walkin" },
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+        $or: [
+          { appointmentDate: date },
+          { "sessions.date": date },
+          { appointmentSlot: { $regex: date } },
+          { "rawData.appointmentDate": date },
+          { "rawData.appointment_date": date },
+          { "rawData.date": date },
+        ],
+      })
+      .toArray();
+
+    const walkinDocs = await db
+      .collection("walkinbookings")
+      .find({
+        appointmentDate: date,
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    const normalizedBookings = [];
+    const seenBookingKey = new Set();
+    const pushBooking = (b) => {
+      const bTime = String(b.time || "").trim();
+      if (!bTime) return;
+      if (timeFilter && bTime !== timeFilter) return;
+      const key = `${normT(b.therapist)}__${bTime}__${String(b.childName || "").trim().toLowerCase()}`;
+      if (seenBookingKey.has(key)) return;
+      seenBookingKey.add(key);
+      normalizedBookings.push(b);
+    };
+
     for (const a of activeAppts) {
-      const aNorm = normT(a.therapistName || a.assignedTherapist);
-      if (!targetNorm || !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) {
-        if (a.appointmentTime) busySet.add(String(a.appointmentTime).trim());
-      }
+      pushBooking({
+        time: a.appointmentTime || "",
+        childName: a.childName || a.patientName || "Booked",
+        parentName: a.parentName || "",
+        phone: a.phoneNumber || a.phone || "",
+        therapist: a.therapistName || a.assignedTherapist || "",
+        department: a.department || a.service || "",
+        bookingStatus: a.bookingStatus || "confirmed",
+        paymentStatus: a.paymentStatus || "pending",
+        bookingId: a.bookingId || "",
+        source: a.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      });
     }
 
-    if (targetNorm) {
-      for (const collName of ["childSchedules", "childschedules"]) {
-        const scheds = await db.collection(collName).find({ status: { $regex: /^active$/i } }).toArray().catch(() => []);
-        for (const sc of scheds) {
-          const slotsArr = Array.isArray(sc.recurring_slots) ? sc.recurring_slots : [];
-          for (const sl of slotsArr) {
-            const slDay = String(sl.day_of_week || sl.dayOfWeek || "").trim().toLowerCase();
-            if (slDay !== dayOfWeek.toLowerCase()) continue;
-            const slTher = normT(sl.therapist_id || sl.therapistId || sl.therapist_name || sc.therapist_id);
-            if (slTher && (slTher === targetNorm || slTher.includes(targetNorm) || targetNorm.includes(slTher))) {
-              const st = String(sl.start_time || sl.startTime || "").trim();
-              if (st) busySet.add(st);
-            }
-          }
+    for (const w of confirmedWebhooks) {
+      const wSessions = Array.isArray(w.sessions) ? w.sessions : [];
+      const matchingSessions = wSessions.filter((s) => String(s?.date || "").trim() === date);
+      if (matchingSessions.length > 0) {
+        for (const s of matchingSessions) {
+          pushBooking({
+            time: s.time || w.appointmentTime || "",
+            childName: w.childName || w.rawData?.childName || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: s.therapist || w.therapistName || w.assignedTherapist || "",
+            department: s.department || w.department || w.service || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      } else {
+        const fallbackDate =
+          String(w.appointmentDate || w.rawData?.appointmentDate || w.rawData?.appointment_date || w.rawData?.date || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{4}-\d{2}-\d{2}/)?.[0] || "");
+        const fallbackTime =
+          String(w.appointmentTime || w.rawData?.appointmentTime || w.rawData?.appointment_time || w.rawData?.time || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{2}:\d{2}/)?.[0] || "");
+        if (fallbackDate === date) {
+          pushBooking({
+            time: fallbackTime,
+            childName: w.childName || w.rawData?.childName || w.rawData?.name || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: w.therapistName || w.assignedTherapist || w.rawData?.therapistName || "",
+            department: w.department || w.service || w.rawData?.department || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
         }
       }
     }
 
-    const finalSlots = candidateTimes
-      .filter((t) => (date !== todayIST ? true : toMins(t) > nowMinsIST))
-      .map((t) => ({
-        time: t,
-        available: !busySet.has(t),
-      }));
+    for (const wk of walkinDocs) {
+      pushBooking({
+        time: wk.appointmentTime || "",
+        childName: wk.childName || "Walk-in Child",
+        parentName: wk.parentName || "",
+        phone: wk.phone || wk.phoneNumber || "",
+        therapist: wk.therapistName || wk.assignedTherapist || "",
+        department: wk.department || wk.service || "",
+        bookingStatus: wk.status || "confirmed",
+        paymentStatus: wk.paymentStatus || "pending",
+        bookingId: wk.bookingId || "",
+        source: "Walk-in",
+      });
+    }
 
-    res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+    normalizedBookings.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+
+    const filteredTimes = timeFilter
+      ? candidateTimes.filter((t) => t === timeFilter)
+      : candidateTimes;
+
+    let totalBooked = 0;
+    let totalFree = 0;
+
+    const therapistRows = activeTherapists.map((th) => {
+      const thName = th.name || th.therapistName || "Therapist";
+      const thNorm = normT(thName);
+      const thDept = th.department || th.specialization || "Therapy";
+      const thDeptNorm = String(thDept).trim().toLowerCase();
+
+      const slots = filteredTimes.map((t) => {
+        const isPast = date < todayIST || (date === todayIST && toMins(t) <= nowMinsIST);
+        const matchedAppt = normalizedBookings.find((a) => {
+          const aTime = String(a.time || "").trim();
+          if (aTime !== t) return false;
+          const aNorm = normT(a.therapist);
+          if (aNorm) {
+            return aNorm === thNorm || aNorm.includes(thNorm) || thNorm.includes(aNorm);
+          }
+          const aDept = String(a.department || "").trim().toLowerCase();
+          return Boolean(aDept && thDeptNorm && (aDept.includes(thDeptNorm) || thDeptNorm.includes(aDept)));
+        });
+
+        if (matchedAppt) {
+          totalBooked += 1;
+          return {
+            time: t,
+            status: "booked",
+            booking: matchedAppt,
+          };
+        }
+        if (isPast) {
+          return { time: t, status: "past", booking: null };
+        }
+        totalFree += 1;
+        return { time: t, status: "free", booking: null };
+      });
+
+      return {
+        id: String(th._id),
+        name: thName,
+        department: thDept,
+        slots,
+      };
+    });
+
+    // Also fetch upcoming confirmed bookings (from todayIST onwards) so admin sees all upcoming child bookings
+    const upcomingRaw = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: { $gte: todayIST },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .sort({ appointmentDate: 1, appointmentTime: 1 })
+      .limit(30)
+      .toArray();
+
+    const upcomingBooked = upcomingRaw.map((u) => ({
+      date: u.appointmentDate || "",
+      time: u.appointmentTime || "",
+      childName: u.childName || u.patientName || "Booked",
+      phone: u.phoneNumber || u.phone || "",
+      therapist: u.therapistName || u.assignedTherapist || "",
+      department: u.department || u.service || "",
+      source: u.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      paymentStatus: u.paymentStatus || "pending",
+    }));
+
+    res.json({
+      success: true,
+      closed: false,
+      date,
+      dayOfWeek,
+      candidateTimes,
+      therapists: therapistRows,
+      bookedList: normalizedBookings,
+      upcomingBooked,
+      summary: {
+        totalBooked: Math.max(totalBooked, normalizedBookings.length),
+        totalFree,
+        totalSlots: Math.max(totalBooked, normalizedBookings.length) + totalFree,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Urgent / Walk-in Booking Creation (Locks Slot Immediately) ───────────────
+adminRouter.post("/webhook/urgent-booking", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.status(503).json({ success: false, message: "Database unavailable" });
+    }
+
+    const childName = String(req.body?.childName || "").trim();
+    const parentName = String(req.body?.parentName || "").trim();
+    const phone = String(req.body?.phone || "").replace(/\D/g, "").trim();
+    const age = Number(req.body?.age || 0) || 0;
+    const department = String(req.body?.department || "Therapy Session").trim();
+    const therapist = String(req.body?.therapist || "").trim();
+    const date = String(req.body?.date || "").trim();
+    const time = String(req.body?.time || "").trim();
+    const fee = Math.max(0, Number(req.body?.fee || 0) || 0);
+    const paymentStatus = String(req.body?.paymentStatus || "completed").trim().toLowerCase();
+    const paymentMethod = String(req.body?.paymentMethod || "cash").trim().toLowerCase();
+    const problem = String(req.body?.problem || "Walk-in / Urgent Booking").trim();
+
+    if (!childName || !/^\d{10}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
+      return res.status(400).json({
+        success: false,
+        message: "childName, valid 10-digit phone, date (YYYY-MM-DD), and time (HH:mm) are required",
+      });
+    }
+
+    // Double-booking guard
+    const normT = (n) =>
+      String(n || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const existingAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        appointmentTime: time,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    const conflict = existingAppts.find((a) => {
+      if (!targetNorm) return true;
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      return !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm);
+    });
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Slot ${date} ${time} (${therapist || "Therapist"}) is already booked for ${conflict.childName || "another child"}.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const bookingId = `WLK-${Date.now().toString(36).toUpperCase()}`;
+    const isPaid = paymentStatus === "completed" || paymentStatus === "paid";
+
+    const webhookDoc = {
+      bookingId,
+      childName,
+      parentName,
+      phone,
+      phoneNumber: phone,
+      age,
+      firstSession: true,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      appointmentSlot: `${date} ${time}`,
+      problem,
+      status: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      paymentMethod,
+      fee,
+      totalAmount: fee,
+      paidOnlineAmount: isPaid ? fee : 0,
+      offlineDueAmount: isPaid ? 0 : fee,
+      totalSessions: 1,
+      sessions: [
+        {
+          date,
+          time,
+          department,
+          therapist: therapist || undefined,
+          completed: false,
+        },
+      ],
+      source: "admin_urgent_walkin",
+      auditLog: [
+        {
+          action: "urgent_walkin_created",
+          detail: `Urgent/Walk-in slot booked for ${date} ${time} (${paymentMethod.toUpperCase()})`,
+          at: nowIso,
+        },
+      ],
+      receivedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const insertRes = await db.collection("walkinbookings").insertOne(webhookDoc);
+
+    await db.collection("appointments").insertOne({
+      bookingId,
+      childName,
+      parentName,
+      phoneNumber: phone,
+      phone,
+      age,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      bookingStatus: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      fee,
+      source: "admin_urgent_walkin",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: { ...webhookDoc, _id: insertRes.insertedId, id: insertRes.insertedId.toString() },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Dedicated Walk-in / Urgent Bookings CRUD ────────────────────────────────
+adminRouter.get("/walkin-bookings", async (_req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) return res.json({ success: true, count: 0, data: [] });
+    const docs = await db.collection("walkinbookings").find({}).sort({ createdAt: -1 }).toArray();
+    const mapped = docs.map((d) => ({ ...d, id: d._id ? d._id.toString() : String(d.id ?? "") }));
+    res.json({ success: true, count: mapped.length, data: mapped });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.patch("/walkin-bookings/:id", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) return res.status(503).json({ success: false, message: "Database unavailable" });
+    const { id } = req.params;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { bookingId: id };
+    const existing = await db.collection("walkinbookings").findOne(filter);
+    if (!existing) return res.status(404).json({ success: false, message: "Walk-in booking not found" });
+
+    const patch = { updatedAt: new Date().toISOString() };
+    const apptPatch = { updatedAt: patch.updatedAt };
+    if (req.body?.status) {
+      patch.status = String(req.body.status).trim().toLowerCase();
+      apptPatch.bookingStatus = patch.status;
+    }
+    if (req.body?.paymentStatus) {
+      patch.paymentStatus = String(req.body.paymentStatus).trim().toLowerCase();
+      apptPatch.paymentStatus = patch.paymentStatus;
+      if (patch.paymentStatus === "completed" || patch.paymentStatus === "paid") {
+        patch.paidOnlineAmount = Number(existing.fee || existing.totalAmount || 0);
+        patch.offlineDueAmount = 0;
+      }
+    }
+    if (req.body?.paymentMethod) {
+      patch.paymentMethod = String(req.body.paymentMethod).trim().toLowerCase();
+    }
+
+    await db.collection("walkinbookings").updateOne(filter, { $set: patch });
+    if (existing.bookingId) {
+      await db.collection("appointments").updateMany({ bookingId: existing.bookingId }, { $set: apptPatch });
+    }
+    const updated = await db.collection("walkinbookings").findOne(filter);
+    res.json({ success: true, data: { ...updated, id: updated._id.toString() } });
+  } catch (error) {
+    next(error);
+  }
+});
+
+adminRouter.delete("/walkin-bookings/:id", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) return res.status(503).json({ success: false, message: "Database unavailable" });
+    const { id } = req.params;
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { bookingId: id };
+    const existing = await db.collection("walkinbookings").findOne(filter);
+    if (!existing) return res.status(404).json({ success: false, message: "Walk-in booking not found" });
+
+    await db.collection("walkinbookings").deleteOne(filter);
+    if (existing.bookingId) {
+      await db.collection("appointments").deleteMany({ bookingId: existing.bookingId });
+    }
+    res.json({ success: true, message: "Walk-in booking deleted" });
   } catch (error) {
     next(error);
   }
@@ -1558,6 +1945,1043 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
       }));
 
     res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Daily Slot Board (Booked vs Free Slots by Date & Time) ──────────────────
+adminRouter.get("/availability/daily-board", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const timeFilter = String(req.query.time || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, candidateTimes: [], therapists: [], summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 } });
+    }
+
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+
+    const activeTherapists = await db
+      .collection("therapists")
+      .find({ isActive: { $ne: false } })
+      .sort({ name: 1 })
+      .toArray();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    // Also pull confirmed bookings & individual sessions for this date from webhookmessages and walkinbookings
+    const confirmedWebhooks = await db
+      .collection("webhookmessages")
+      .find({
+        source: { $ne: "admin_urgent_walkin" },
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+        $or: [
+          { appointmentDate: date },
+          { "sessions.date": date },
+          { appointmentSlot: { $regex: date } },
+          { "rawData.appointmentDate": date },
+          { "rawData.appointment_date": date },
+          { "rawData.date": date },
+        ],
+      })
+      .toArray();
+
+    const walkinDocs = await db
+      .collection("walkinbookings")
+      .find({
+        appointmentDate: date,
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    const normalizedBookings = [];
+    const seenBookingKey = new Set();
+    const pushBooking = (b) => {
+      const bTime = String(b.time || "").trim();
+      if (!bTime) return;
+      if (timeFilter && bTime !== timeFilter) return;
+      const key = `${normT(b.therapist)}__${bTime}__${String(b.childName || "").trim().toLowerCase()}`;
+      if (seenBookingKey.has(key)) return;
+      seenBookingKey.add(key);
+      normalizedBookings.push(b);
+    };
+
+    for (const a of activeAppts) {
+      pushBooking({
+        time: a.appointmentTime || "",
+        childName: a.childName || a.patientName || "Booked",
+        parentName: a.parentName || "",
+        phone: a.phoneNumber || a.phone || "",
+        therapist: a.therapistName || a.assignedTherapist || "",
+        department: a.department || a.service || "",
+        bookingStatus: a.bookingStatus || "confirmed",
+        paymentStatus: a.paymentStatus || "pending",
+        bookingId: a.bookingId || "",
+        source: a.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      });
+    }
+
+    for (const w of confirmedWebhooks) {
+      const wSessions = Array.isArray(w.sessions) ? w.sessions : [];
+      const matchingSessions = wSessions.filter((s) => String(s?.date || "").trim() === date);
+      if (matchingSessions.length > 0) {
+        for (const s of matchingSessions) {
+          pushBooking({
+            time: s.time || w.appointmentTime || "",
+            childName: w.childName || w.rawData?.childName || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: s.therapist || w.therapistName || w.assignedTherapist || "",
+            department: s.department || w.department || w.service || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      } else {
+        const fallbackDate =
+          String(w.appointmentDate || w.rawData?.appointmentDate || w.rawData?.appointment_date || w.rawData?.date || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{4}-\d{2}-\d{2}/)?.[0] || "");
+        const fallbackTime =
+          String(w.appointmentTime || w.rawData?.appointmentTime || w.rawData?.appointment_time || w.rawData?.time || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{2}:\d{2}/)?.[0] || "");
+        if (fallbackDate === date) {
+          pushBooking({
+            time: fallbackTime,
+            childName: w.childName || w.rawData?.childName || w.rawData?.name || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: w.therapistName || w.assignedTherapist || w.rawData?.therapistName || "",
+            department: w.department || w.service || w.rawData?.department || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      }
+    }
+
+    for (const wk of walkinDocs) {
+      pushBooking({
+        time: wk.appointmentTime || "",
+        childName: wk.childName || "Walk-in Child",
+        parentName: wk.parentName || "",
+        phone: wk.phone || wk.phoneNumber || "",
+        therapist: wk.therapistName || wk.assignedTherapist || "",
+        department: wk.department || wk.service || "",
+        bookingStatus: wk.status || "confirmed",
+        paymentStatus: wk.paymentStatus || "pending",
+        bookingId: wk.bookingId || "",
+        source: "Walk-in",
+      });
+    }
+
+    normalizedBookings.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+
+    const filteredTimes = timeFilter
+      ? candidateTimes.filter((t) => t === timeFilter)
+      : candidateTimes;
+
+    let totalBooked = 0;
+    let totalFree = 0;
+
+    const therapistRows = activeTherapists.map((th) => {
+      const thName = th.name || th.therapistName || "Therapist";
+      const thNorm = normT(thName);
+      const thDept = th.department || th.specialization || "Therapy";
+      const thDeptNorm = String(thDept).trim().toLowerCase();
+
+      const slots = filteredTimes.map((t) => {
+        const isPast = date < todayIST || (date === todayIST && toMins(t) <= nowMinsIST);
+        const matchedAppt = normalizedBookings.find((a) => {
+          const aTime = String(a.time || "").trim();
+          if (aTime !== t) return false;
+          const aNorm = normT(a.therapist);
+          if (aNorm) {
+            return aNorm === thNorm || aNorm.includes(thNorm) || thNorm.includes(aNorm);
+          }
+          const aDept = String(a.department || "").trim().toLowerCase();
+          return Boolean(aDept && thDeptNorm && (aDept.includes(thDeptNorm) || thDeptNorm.includes(aDept)));
+        });
+
+        if (matchedAppt) {
+          totalBooked += 1;
+          return {
+            time: t,
+            status: "booked",
+            booking: matchedAppt,
+          };
+        }
+        if (isPast) {
+          return { time: t, status: "past", booking: null };
+        }
+        totalFree += 1;
+        return { time: t, status: "free", booking: null };
+      });
+
+      return {
+        id: String(th._id),
+        name: thName,
+        department: thDept,
+        slots,
+      };
+    });
+
+    // Also fetch upcoming confirmed bookings (from todayIST onwards) so admin sees all upcoming child bookings
+    const upcomingRaw = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: { $gte: todayIST },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .sort({ appointmentDate: 1, appointmentTime: 1 })
+      .limit(30)
+      .toArray();
+
+    const upcomingBooked = upcomingRaw.map((u) => ({
+      date: u.appointmentDate || "",
+      time: u.appointmentTime || "",
+      childName: u.childName || u.patientName || "Booked",
+      phone: u.phoneNumber || u.phone || "",
+      therapist: u.therapistName || u.assignedTherapist || "",
+      department: u.department || u.service || "",
+      source: u.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      paymentStatus: u.paymentStatus || "pending",
+    }));
+
+    res.json({
+      success: true,
+      closed: false,
+      date,
+      dayOfWeek,
+      candidateTimes,
+      therapists: therapistRows,
+      bookedList: normalizedBookings,
+      upcomingBooked,
+      summary: {
+        totalBooked: Math.max(totalBooked, normalizedBookings.length),
+        totalFree,
+        totalSlots: Math.max(totalBooked, normalizedBookings.length) + totalFree,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Urgent / Walk-in Booking Creation (Locks Slot Immediately) ───────────────
+adminRouter.post("/webhook/urgent-booking", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.status(503).json({ success: false, message: "Database unavailable" });
+    }
+
+    const childName = String(req.body?.childName || "").trim();
+    const parentName = String(req.body?.parentName || "").trim();
+    const phone = String(req.body?.phone || "").replace(/\D/g, "").trim();
+    const age = Number(req.body?.age || 0) || 0;
+    const department = String(req.body?.department || "Therapy Session").trim();
+    const therapist = String(req.body?.therapist || "").trim();
+    const date = String(req.body?.date || "").trim();
+    const time = String(req.body?.time || "").trim();
+    const fee = Math.max(0, Number(req.body?.fee || 0) || 0);
+    const paymentStatus = String(req.body?.paymentStatus || "completed").trim().toLowerCase();
+    const paymentMethod = String(req.body?.paymentMethod || "cash").trim().toLowerCase();
+    const problem = String(req.body?.problem || "Walk-in / Urgent Booking").trim();
+
+    if (!childName || !/^\d{10}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
+      return res.status(400).json({
+        success: false,
+        message: "childName, valid 10-digit phone, date (YYYY-MM-DD), and time (HH:mm) are required",
+      });
+    }
+
+    // Double-booking guard
+    const normT = (n) =>
+      String(n || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const existingAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        appointmentTime: time,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    const conflict = existingAppts.find((a) => {
+      if (!targetNorm) return true;
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      return !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm);
+    });
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Slot ${date} ${time} (${therapist || "Therapist"}) is already booked for ${conflict.childName || "another child"}.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const bookingId = `WLK-${Date.now().toString(36).toUpperCase()}`;
+    const isPaid = paymentStatus === "completed" || paymentStatus === "paid";
+
+    const webhookDoc = {
+      bookingId,
+      childName,
+      parentName,
+      phone,
+      phoneNumber: phone,
+      age,
+      firstSession: true,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      appointmentSlot: `${date} ${time}`,
+      problem,
+      status: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      paymentMethod,
+      fee,
+      totalAmount: fee,
+      paidOnlineAmount: isPaid ? fee : 0,
+      offlineDueAmount: isPaid ? 0 : fee,
+      totalSessions: 1,
+      sessions: [
+        {
+          date,
+          time,
+          department,
+          therapist: therapist || undefined,
+          completed: false,
+        },
+      ],
+      source: "admin_urgent_walkin",
+      auditLog: [
+        {
+          action: "urgent_walkin_created",
+          detail: `Urgent/Walk-in slot booked for ${date} ${time} (${paymentMethod.toUpperCase()})`,
+          at: nowIso,
+        },
+      ],
+      receivedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const insertRes = await db.collection("walkinbookings").insertOne(webhookDoc);
+
+    await db.collection("appointments").insertOne({
+      bookingId,
+      childName,
+      parentName,
+      phoneNumber: phone,
+      phone,
+      age,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      bookingStatus: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      fee,
+      source: "admin_urgent_walkin",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: { ...webhookDoc, _id: insertRes.insertedId, id: insertRes.insertedId.toString() },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Live Free Slots Lookup for Admin Reschedule Modal ───────────────────────
+adminRouter.get("/availability/free-slots", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const therapist = String(req.query.therapist || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, slots: [] });
+    }
+
+    // 1. Check active clinicHolidays
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        slots: [],
+      });
+    }
+
+    // 2. Determine day of week & clinic timings
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        slots: [],
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    // Filter past IST slots if date is today
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    // 3. Check occupied times for selected therapist (or general) across appointments & childSchedules
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const busySet = new Set();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    for (const a of activeAppts) {
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      if (!targetNorm || !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm)) {
+        if (a.appointmentTime) busySet.add(String(a.appointmentTime).trim());
+      }
+    }
+
+    if (targetNorm) {
+      for (const collName of ["childSchedules", "childschedules"]) {
+        const scheds = await db.collection(collName).find({ status: { $regex: /^active$/i } }).toArray().catch(() => []);
+        for (const sc of scheds) {
+          const slotsArr = Array.isArray(sc.recurring_slots) ? sc.recurring_slots : [];
+          for (const sl of slotsArr) {
+            const slDay = String(sl.day_of_week || sl.dayOfWeek || "").trim().toLowerCase();
+            if (slDay !== dayOfWeek.toLowerCase()) continue;
+            const slTher = normT(sl.therapist_id || sl.therapistId || sl.therapist_name || sc.therapist_id);
+            if (slTher && (slTher === targetNorm || slTher.includes(targetNorm) || targetNorm.includes(slTher))) {
+              const st = String(sl.start_time || sl.startTime || "").trim();
+              if (st) busySet.add(st);
+            }
+          }
+        }
+      }
+    }
+
+    const finalSlots = candidateTimes
+      .filter((t) => (date !== todayIST ? true : toMins(t) > nowMinsIST))
+      .map((t) => ({
+        time: t,
+        available: !busySet.has(t),
+      }));
+
+    res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Daily Slot Board (Booked vs Free Slots by Date & Time) ──────────────────
+adminRouter.get("/availability/daily-board", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const timeFilter = String(req.query.time || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, candidateTimes: [], therapists: [], summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 } });
+    }
+
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+
+    const activeTherapists = await db
+      .collection("therapists")
+      .find({ isActive: { $ne: false } })
+      .sort({ name: 1 })
+      .toArray();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    // Also pull confirmed bookings & individual sessions for this date from webhookmessages and walkinbookings
+    const confirmedWebhooks = await db
+      .collection("webhookmessages")
+      .find({
+        source: { $ne: "admin_urgent_walkin" },
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+        $or: [
+          { appointmentDate: date },
+          { "sessions.date": date },
+          { appointmentSlot: { $regex: date } },
+          { "rawData.appointmentDate": date },
+          { "rawData.appointment_date": date },
+          { "rawData.date": date },
+        ],
+      })
+      .toArray();
+
+    const walkinDocs = await db
+      .collection("walkinbookings")
+      .find({
+        appointmentDate: date,
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    const normalizedBookings = [];
+    const seenBookingKey = new Set();
+    const pushBooking = (b) => {
+      const bTime = String(b.time || "").trim();
+      if (!bTime) return;
+      if (timeFilter && bTime !== timeFilter) return;
+      const key = `${normT(b.therapist)}__${bTime}__${String(b.childName || "").trim().toLowerCase()}`;
+      if (seenBookingKey.has(key)) return;
+      seenBookingKey.add(key);
+      normalizedBookings.push(b);
+    };
+
+    for (const a of activeAppts) {
+      pushBooking({
+        time: a.appointmentTime || "",
+        childName: a.childName || a.patientName || "Booked",
+        parentName: a.parentName || "",
+        phone: a.phoneNumber || a.phone || "",
+        therapist: a.therapistName || a.assignedTherapist || "",
+        department: a.department || a.service || "",
+        bookingStatus: a.bookingStatus || "confirmed",
+        paymentStatus: a.paymentStatus || "pending",
+        bookingId: a.bookingId || "",
+        source: a.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      });
+    }
+
+    for (const w of confirmedWebhooks) {
+      const wSessions = Array.isArray(w.sessions) ? w.sessions : [];
+      const matchingSessions = wSessions.filter((s) => String(s?.date || "").trim() === date);
+      if (matchingSessions.length > 0) {
+        for (const s of matchingSessions) {
+          pushBooking({
+            time: s.time || w.appointmentTime || "",
+            childName: w.childName || w.rawData?.childName || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: s.therapist || w.therapistName || w.assignedTherapist || "",
+            department: s.department || w.department || w.service || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      } else {
+        const fallbackDate =
+          String(w.appointmentDate || w.rawData?.appointmentDate || w.rawData?.appointment_date || w.rawData?.date || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{4}-\d{2}-\d{2}/)?.[0] || "");
+        const fallbackTime =
+          String(w.appointmentTime || w.rawData?.appointmentTime || w.rawData?.appointment_time || w.rawData?.time || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{2}:\d{2}/)?.[0] || "");
+        if (fallbackDate === date) {
+          pushBooking({
+            time: fallbackTime,
+            childName: w.childName || w.rawData?.childName || w.rawData?.name || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: w.therapistName || w.assignedTherapist || w.rawData?.therapistName || "",
+            department: w.department || w.service || w.rawData?.department || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      }
+    }
+
+    for (const wk of walkinDocs) {
+      pushBooking({
+        time: wk.appointmentTime || "",
+        childName: wk.childName || "Walk-in Child",
+        parentName: wk.parentName || "",
+        phone: wk.phone || wk.phoneNumber || "",
+        therapist: wk.therapistName || wk.assignedTherapist || "",
+        department: wk.department || wk.service || "",
+        bookingStatus: wk.status || "confirmed",
+        paymentStatus: wk.paymentStatus || "pending",
+        bookingId: wk.bookingId || "",
+        source: "Walk-in",
+      });
+    }
+
+    normalizedBookings.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+
+    const filteredTimes = timeFilter
+      ? candidateTimes.filter((t) => t === timeFilter)
+      : candidateTimes;
+
+    let totalBooked = 0;
+    let totalFree = 0;
+
+    const therapistRows = activeTherapists.map((th) => {
+      const thName = th.name || th.therapistName || "Therapist";
+      const thNorm = normT(thName);
+      const thDept = th.department || th.specialization || "Therapy";
+      const thDeptNorm = String(thDept).trim().toLowerCase();
+
+      const slots = filteredTimes.map((t) => {
+        const isPast = date < todayIST || (date === todayIST && toMins(t) <= nowMinsIST);
+        const matchedAppt = normalizedBookings.find((a) => {
+          const aTime = String(a.time || "").trim();
+          if (aTime !== t) return false;
+          const aNorm = normT(a.therapist);
+          if (aNorm) {
+            return aNorm === thNorm || aNorm.includes(thNorm) || thNorm.includes(aNorm);
+          }
+          const aDept = String(a.department || "").trim().toLowerCase();
+          return Boolean(aDept && thDeptNorm && (aDept.includes(thDeptNorm) || thDeptNorm.includes(aDept)));
+        });
+
+        if (matchedAppt) {
+          totalBooked += 1;
+          return {
+            time: t,
+            status: "booked",
+            booking: matchedAppt,
+          };
+        }
+        if (isPast) {
+          return { time: t, status: "past", booking: null };
+        }
+        totalFree += 1;
+        return { time: t, status: "free", booking: null };
+      });
+
+      return {
+        id: String(th._id),
+        name: thName,
+        department: thDept,
+        slots,
+      };
+    });
+
+    // Also fetch upcoming confirmed bookings (from todayIST onwards) so admin sees all upcoming child bookings
+    const upcomingRaw = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: { $gte: todayIST },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .sort({ appointmentDate: 1, appointmentTime: 1 })
+      .limit(30)
+      .toArray();
+
+    const upcomingBooked = upcomingRaw.map((u) => ({
+      date: u.appointmentDate || "",
+      time: u.appointmentTime || "",
+      childName: u.childName || u.patientName || "Booked",
+      phone: u.phoneNumber || u.phone || "",
+      therapist: u.therapistName || u.assignedTherapist || "",
+      department: u.department || u.service || "",
+      source: u.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      paymentStatus: u.paymentStatus || "pending",
+    }));
+
+    res.json({
+      success: true,
+      closed: false,
+      date,
+      dayOfWeek,
+      candidateTimes,
+      therapists: therapistRows,
+      bookedList: normalizedBookings,
+      upcomingBooked,
+      summary: {
+        totalBooked: Math.max(totalBooked, normalizedBookings.length),
+        totalFree,
+        totalSlots: Math.max(totalBooked, normalizedBookings.length) + totalFree,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Urgent / Walk-in Booking Creation (Locks Slot Immediately) ───────────────
+adminRouter.post("/webhook/urgent-booking", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.status(503).json({ success: false, message: "Database unavailable" });
+    }
+
+    const childName = String(req.body?.childName || "").trim();
+    const parentName = String(req.body?.parentName || "").trim();
+    const phone = String(req.body?.phone || "").replace(/\D/g, "").trim();
+    const age = Number(req.body?.age || 0) || 0;
+    const department = String(req.body?.department || "Therapy Session").trim();
+    const therapist = String(req.body?.therapist || "").trim();
+    const date = String(req.body?.date || "").trim();
+    const time = String(req.body?.time || "").trim();
+    const fee = Math.max(0, Number(req.body?.fee || 0) || 0);
+    const paymentStatus = String(req.body?.paymentStatus || "completed").trim().toLowerCase();
+    const paymentMethod = String(req.body?.paymentMethod || "cash").trim().toLowerCase();
+    const problem = String(req.body?.problem || "Walk-in / Urgent Booking").trim();
+
+    if (!childName || !/^\d{10}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
+      return res.status(400).json({
+        success: false,
+        message: "childName, valid 10-digit phone, date (YYYY-MM-DD), and time (HH:mm) are required",
+      });
+    }
+
+    // Double-booking guard
+    const normT = (n) =>
+      String(n || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const existingAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        appointmentTime: time,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    const conflict = existingAppts.find((a) => {
+      if (!targetNorm) return true;
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      return !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm);
+    });
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Slot ${date} ${time} (${therapist || "Therapist"}) is already booked for ${conflict.childName || "another child"}.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const bookingId = `WLK-${Date.now().toString(36).toUpperCase()}`;
+    const isPaid = paymentStatus === "completed" || paymentStatus === "paid";
+
+    const webhookDoc = {
+      bookingId,
+      childName,
+      parentName,
+      phone,
+      phoneNumber: phone,
+      age,
+      firstSession: true,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      appointmentSlot: `${date} ${time}`,
+      problem,
+      status: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      paymentMethod,
+      fee,
+      totalAmount: fee,
+      paidOnlineAmount: isPaid ? fee : 0,
+      offlineDueAmount: isPaid ? 0 : fee,
+      totalSessions: 1,
+      sessions: [
+        {
+          date,
+          time,
+          department,
+          therapist: therapist || undefined,
+          completed: false,
+        },
+      ],
+      source: "admin_urgent_walkin",
+      auditLog: [
+        {
+          action: "urgent_walkin_created",
+          detail: `Urgent/Walk-in slot booked for ${date} ${time} (${paymentMethod.toUpperCase()})`,
+          at: nowIso,
+        },
+      ],
+      receivedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const insertRes = await db.collection("walkinbookings").insertOne(webhookDoc);
+
+    await db.collection("appointments").insertOne({
+      bookingId,
+      childName,
+      parentName,
+      phoneNumber: phone,
+      phone,
+      age,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      bookingStatus: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      fee,
+      source: "admin_urgent_walkin",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: { ...webhookDoc, _id: insertRes.insertedId, id: insertRes.insertedId.toString() },
+    });
   } catch (error) {
     next(error);
   }
@@ -2064,6 +3488,454 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
   }
 });
 
+// ── Daily Slot Board (Booked vs Free Slots by Date & Time) ──────────────────
+adminRouter.get("/availability/daily-board", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const timeFilter = String(req.query.time || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, candidateTimes: [], therapists: [], summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 } });
+    }
+
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+
+    const activeTherapists = await db
+      .collection("therapists")
+      .find({ isActive: { $ne: false } })
+      .sort({ name: 1 })
+      .toArray();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    // Also pull confirmed bookings & individual sessions for this date from webhookmessages and walkinbookings
+    const confirmedWebhooks = await db
+      .collection("webhookmessages")
+      .find({
+        source: { $ne: "admin_urgent_walkin" },
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+        $or: [
+          { appointmentDate: date },
+          { "sessions.date": date },
+          { appointmentSlot: { $regex: date } },
+          { "rawData.appointmentDate": date },
+          { "rawData.appointment_date": date },
+          { "rawData.date": date },
+        ],
+      })
+      .toArray();
+
+    const walkinDocs = await db
+      .collection("walkinbookings")
+      .find({
+        appointmentDate: date,
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    const normalizedBookings = [];
+    const seenBookingKey = new Set();
+    const pushBooking = (b) => {
+      const bTime = String(b.time || "").trim();
+      if (!bTime) return;
+      if (timeFilter && bTime !== timeFilter) return;
+      const key = `${normT(b.therapist)}__${bTime}__${String(b.childName || "").trim().toLowerCase()}`;
+      if (seenBookingKey.has(key)) return;
+      seenBookingKey.add(key);
+      normalizedBookings.push(b);
+    };
+
+    for (const a of activeAppts) {
+      pushBooking({
+        time: a.appointmentTime || "",
+        childName: a.childName || a.patientName || "Booked",
+        parentName: a.parentName || "",
+        phone: a.phoneNumber || a.phone || "",
+        therapist: a.therapistName || a.assignedTherapist || "",
+        department: a.department || a.service || "",
+        bookingStatus: a.bookingStatus || "confirmed",
+        paymentStatus: a.paymentStatus || "pending",
+        bookingId: a.bookingId || "",
+        source: a.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      });
+    }
+
+    for (const w of confirmedWebhooks) {
+      const wSessions = Array.isArray(w.sessions) ? w.sessions : [];
+      const matchingSessions = wSessions.filter((s) => String(s?.date || "").trim() === date);
+      if (matchingSessions.length > 0) {
+        for (const s of matchingSessions) {
+          pushBooking({
+            time: s.time || w.appointmentTime || "",
+            childName: w.childName || w.rawData?.childName || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: s.therapist || w.therapistName || w.assignedTherapist || "",
+            department: s.department || w.department || w.service || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      } else {
+        const fallbackDate =
+          String(w.appointmentDate || w.rawData?.appointmentDate || w.rawData?.appointment_date || w.rawData?.date || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{4}-\d{2}-\d{2}/)?.[0] || "");
+        const fallbackTime =
+          String(w.appointmentTime || w.rawData?.appointmentTime || w.rawData?.appointment_time || w.rawData?.time || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{2}:\d{2}/)?.[0] || "");
+        if (fallbackDate === date) {
+          pushBooking({
+            time: fallbackTime,
+            childName: w.childName || w.rawData?.childName || w.rawData?.name || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: w.therapistName || w.assignedTherapist || w.rawData?.therapistName || "",
+            department: w.department || w.service || w.rawData?.department || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      }
+    }
+
+    for (const wk of walkinDocs) {
+      pushBooking({
+        time: wk.appointmentTime || "",
+        childName: wk.childName || "Walk-in Child",
+        parentName: wk.parentName || "",
+        phone: wk.phone || wk.phoneNumber || "",
+        therapist: wk.therapistName || wk.assignedTherapist || "",
+        department: wk.department || wk.service || "",
+        bookingStatus: wk.status || "confirmed",
+        paymentStatus: wk.paymentStatus || "pending",
+        bookingId: wk.bookingId || "",
+        source: "Walk-in",
+      });
+    }
+
+    normalizedBookings.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+
+    const filteredTimes = timeFilter
+      ? candidateTimes.filter((t) => t === timeFilter)
+      : candidateTimes;
+
+    let totalBooked = 0;
+    let totalFree = 0;
+
+    const therapistRows = activeTherapists.map((th) => {
+      const thName = th.name || th.therapistName || "Therapist";
+      const thNorm = normT(thName);
+      const thDept = th.department || th.specialization || "Therapy";
+      const thDeptNorm = String(thDept).trim().toLowerCase();
+
+      const slots = filteredTimes.map((t) => {
+        const isPast = date < todayIST || (date === todayIST && toMins(t) <= nowMinsIST);
+        const matchedAppt = normalizedBookings.find((a) => {
+          const aTime = String(a.time || "").trim();
+          if (aTime !== t) return false;
+          const aNorm = normT(a.therapist);
+          if (aNorm) {
+            return aNorm === thNorm || aNorm.includes(thNorm) || thNorm.includes(aNorm);
+          }
+          const aDept = String(a.department || "").trim().toLowerCase();
+          return Boolean(aDept && thDeptNorm && (aDept.includes(thDeptNorm) || thDeptNorm.includes(aDept)));
+        });
+
+        if (matchedAppt) {
+          totalBooked += 1;
+          return {
+            time: t,
+            status: "booked",
+            booking: matchedAppt,
+          };
+        }
+        if (isPast) {
+          return { time: t, status: "past", booking: null };
+        }
+        totalFree += 1;
+        return { time: t, status: "free", booking: null };
+      });
+
+      return {
+        id: String(th._id),
+        name: thName,
+        department: thDept,
+        slots,
+      };
+    });
+
+    // Also fetch upcoming confirmed bookings (from todayIST onwards) so admin sees all upcoming child bookings
+    const upcomingRaw = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: { $gte: todayIST },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .sort({ appointmentDate: 1, appointmentTime: 1 })
+      .limit(30)
+      .toArray();
+
+    const upcomingBooked = upcomingRaw.map((u) => ({
+      date: u.appointmentDate || "",
+      time: u.appointmentTime || "",
+      childName: u.childName || u.patientName || "Booked",
+      phone: u.phoneNumber || u.phone || "",
+      therapist: u.therapistName || u.assignedTherapist || "",
+      department: u.department || u.service || "",
+      source: u.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      paymentStatus: u.paymentStatus || "pending",
+    }));
+
+    res.json({
+      success: true,
+      closed: false,
+      date,
+      dayOfWeek,
+      candidateTimes,
+      therapists: therapistRows,
+      bookedList: normalizedBookings,
+      upcomingBooked,
+      summary: {
+        totalBooked: Math.max(totalBooked, normalizedBookings.length),
+        totalFree,
+        totalSlots: Math.max(totalBooked, normalizedBookings.length) + totalFree,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Urgent / Walk-in Booking Creation (Locks Slot Immediately) ───────────────
+adminRouter.post("/webhook/urgent-booking", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.status(503).json({ success: false, message: "Database unavailable" });
+    }
+
+    const childName = String(req.body?.childName || "").trim();
+    const parentName = String(req.body?.parentName || "").trim();
+    const phone = String(req.body?.phone || "").replace(/\D/g, "").trim();
+    const age = Number(req.body?.age || 0) || 0;
+    const department = String(req.body?.department || "Therapy Session").trim();
+    const therapist = String(req.body?.therapist || "").trim();
+    const date = String(req.body?.date || "").trim();
+    const time = String(req.body?.time || "").trim();
+    const fee = Math.max(0, Number(req.body?.fee || 0) || 0);
+    const paymentStatus = String(req.body?.paymentStatus || "completed").trim().toLowerCase();
+    const paymentMethod = String(req.body?.paymentMethod || "cash").trim().toLowerCase();
+    const problem = String(req.body?.problem || "Walk-in / Urgent Booking").trim();
+
+    if (!childName || !/^\d{10}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
+      return res.status(400).json({
+        success: false,
+        message: "childName, valid 10-digit phone, date (YYYY-MM-DD), and time (HH:mm) are required",
+      });
+    }
+
+    // Double-booking guard
+    const normT = (n) =>
+      String(n || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const existingAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        appointmentTime: time,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    const conflict = existingAppts.find((a) => {
+      if (!targetNorm) return true;
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      return !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm);
+    });
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Slot ${date} ${time} (${therapist || "Therapist"}) is already booked for ${conflict.childName || "another child"}.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const bookingId = `WLK-${Date.now().toString(36).toUpperCase()}`;
+    const isPaid = paymentStatus === "completed" || paymentStatus === "paid";
+
+    const webhookDoc = {
+      bookingId,
+      childName,
+      parentName,
+      phone,
+      phoneNumber: phone,
+      age,
+      firstSession: true,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      appointmentSlot: `${date} ${time}`,
+      problem,
+      status: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      paymentMethod,
+      fee,
+      totalAmount: fee,
+      paidOnlineAmount: isPaid ? fee : 0,
+      offlineDueAmount: isPaid ? 0 : fee,
+      totalSessions: 1,
+      sessions: [
+        {
+          date,
+          time,
+          department,
+          therapist: therapist || undefined,
+          completed: false,
+        },
+      ],
+      source: "admin_urgent_walkin",
+      auditLog: [
+        {
+          action: "urgent_walkin_created",
+          detail: `Urgent/Walk-in slot booked for ${date} ${time} (${paymentMethod.toUpperCase()})`,
+          at: nowIso,
+        },
+      ],
+      receivedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const insertRes = await db.collection("walkinbookings").insertOne(webhookDoc);
+
+    await db.collection("appointments").insertOne({
+      bookingId,
+      childName,
+      parentName,
+      phoneNumber: phone,
+      phone,
+      age,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      bookingStatus: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      fee,
+      source: "admin_urgent_walkin",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: { ...webhookDoc, _id: insertRes.insertedId, id: insertRes.insertedId.toString() },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 
 adminRouter.post("/availability/holidays", async (req, res, next) => {
   try {
@@ -2240,6 +4112,454 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
   }
 });
 
+// ── Daily Slot Board (Booked vs Free Slots by Date & Time) ──────────────────
+adminRouter.get("/availability/daily-board", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const timeFilter = String(req.query.time || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, candidateTimes: [], therapists: [], summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 } });
+    }
+
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+
+    const activeTherapists = await db
+      .collection("therapists")
+      .find({ isActive: { $ne: false } })
+      .sort({ name: 1 })
+      .toArray();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    // Also pull confirmed bookings & individual sessions for this date from webhookmessages and walkinbookings
+    const confirmedWebhooks = await db
+      .collection("webhookmessages")
+      .find({
+        source: { $ne: "admin_urgent_walkin" },
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+        $or: [
+          { appointmentDate: date },
+          { "sessions.date": date },
+          { appointmentSlot: { $regex: date } },
+          { "rawData.appointmentDate": date },
+          { "rawData.appointment_date": date },
+          { "rawData.date": date },
+        ],
+      })
+      .toArray();
+
+    const walkinDocs = await db
+      .collection("walkinbookings")
+      .find({
+        appointmentDate: date,
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    const normalizedBookings = [];
+    const seenBookingKey = new Set();
+    const pushBooking = (b) => {
+      const bTime = String(b.time || "").trim();
+      if (!bTime) return;
+      if (timeFilter && bTime !== timeFilter) return;
+      const key = `${normT(b.therapist)}__${bTime}__${String(b.childName || "").trim().toLowerCase()}`;
+      if (seenBookingKey.has(key)) return;
+      seenBookingKey.add(key);
+      normalizedBookings.push(b);
+    };
+
+    for (const a of activeAppts) {
+      pushBooking({
+        time: a.appointmentTime || "",
+        childName: a.childName || a.patientName || "Booked",
+        parentName: a.parentName || "",
+        phone: a.phoneNumber || a.phone || "",
+        therapist: a.therapistName || a.assignedTherapist || "",
+        department: a.department || a.service || "",
+        bookingStatus: a.bookingStatus || "confirmed",
+        paymentStatus: a.paymentStatus || "pending",
+        bookingId: a.bookingId || "",
+        source: a.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      });
+    }
+
+    for (const w of confirmedWebhooks) {
+      const wSessions = Array.isArray(w.sessions) ? w.sessions : [];
+      const matchingSessions = wSessions.filter((s) => String(s?.date || "").trim() === date);
+      if (matchingSessions.length > 0) {
+        for (const s of matchingSessions) {
+          pushBooking({
+            time: s.time || w.appointmentTime || "",
+            childName: w.childName || w.rawData?.childName || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: s.therapist || w.therapistName || w.assignedTherapist || "",
+            department: s.department || w.department || w.service || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      } else {
+        const fallbackDate =
+          String(w.appointmentDate || w.rawData?.appointmentDate || w.rawData?.appointment_date || w.rawData?.date || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{4}-\d{2}-\d{2}/)?.[0] || "");
+        const fallbackTime =
+          String(w.appointmentTime || w.rawData?.appointmentTime || w.rawData?.appointment_time || w.rawData?.time || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{2}:\d{2}/)?.[0] || "");
+        if (fallbackDate === date) {
+          pushBooking({
+            time: fallbackTime,
+            childName: w.childName || w.rawData?.childName || w.rawData?.name || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: w.therapistName || w.assignedTherapist || w.rawData?.therapistName || "",
+            department: w.department || w.service || w.rawData?.department || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      }
+    }
+
+    for (const wk of walkinDocs) {
+      pushBooking({
+        time: wk.appointmentTime || "",
+        childName: wk.childName || "Walk-in Child",
+        parentName: wk.parentName || "",
+        phone: wk.phone || wk.phoneNumber || "",
+        therapist: wk.therapistName || wk.assignedTherapist || "",
+        department: wk.department || wk.service || "",
+        bookingStatus: wk.status || "confirmed",
+        paymentStatus: wk.paymentStatus || "pending",
+        bookingId: wk.bookingId || "",
+        source: "Walk-in",
+      });
+    }
+
+    normalizedBookings.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+
+    const filteredTimes = timeFilter
+      ? candidateTimes.filter((t) => t === timeFilter)
+      : candidateTimes;
+
+    let totalBooked = 0;
+    let totalFree = 0;
+
+    const therapistRows = activeTherapists.map((th) => {
+      const thName = th.name || th.therapistName || "Therapist";
+      const thNorm = normT(thName);
+      const thDept = th.department || th.specialization || "Therapy";
+      const thDeptNorm = String(thDept).trim().toLowerCase();
+
+      const slots = filteredTimes.map((t) => {
+        const isPast = date < todayIST || (date === todayIST && toMins(t) <= nowMinsIST);
+        const matchedAppt = normalizedBookings.find((a) => {
+          const aTime = String(a.time || "").trim();
+          if (aTime !== t) return false;
+          const aNorm = normT(a.therapist);
+          if (aNorm) {
+            return aNorm === thNorm || aNorm.includes(thNorm) || thNorm.includes(aNorm);
+          }
+          const aDept = String(a.department || "").trim().toLowerCase();
+          return Boolean(aDept && thDeptNorm && (aDept.includes(thDeptNorm) || thDeptNorm.includes(aDept)));
+        });
+
+        if (matchedAppt) {
+          totalBooked += 1;
+          return {
+            time: t,
+            status: "booked",
+            booking: matchedAppt,
+          };
+        }
+        if (isPast) {
+          return { time: t, status: "past", booking: null };
+        }
+        totalFree += 1;
+        return { time: t, status: "free", booking: null };
+      });
+
+      return {
+        id: String(th._id),
+        name: thName,
+        department: thDept,
+        slots,
+      };
+    });
+
+    // Also fetch upcoming confirmed bookings (from todayIST onwards) so admin sees all upcoming child bookings
+    const upcomingRaw = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: { $gte: todayIST },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .sort({ appointmentDate: 1, appointmentTime: 1 })
+      .limit(30)
+      .toArray();
+
+    const upcomingBooked = upcomingRaw.map((u) => ({
+      date: u.appointmentDate || "",
+      time: u.appointmentTime || "",
+      childName: u.childName || u.patientName || "Booked",
+      phone: u.phoneNumber || u.phone || "",
+      therapist: u.therapistName || u.assignedTherapist || "",
+      department: u.department || u.service || "",
+      source: u.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      paymentStatus: u.paymentStatus || "pending",
+    }));
+
+    res.json({
+      success: true,
+      closed: false,
+      date,
+      dayOfWeek,
+      candidateTimes,
+      therapists: therapistRows,
+      bookedList: normalizedBookings,
+      upcomingBooked,
+      summary: {
+        totalBooked: Math.max(totalBooked, normalizedBookings.length),
+        totalFree,
+        totalSlots: Math.max(totalBooked, normalizedBookings.length) + totalFree,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Urgent / Walk-in Booking Creation (Locks Slot Immediately) ───────────────
+adminRouter.post("/webhook/urgent-booking", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.status(503).json({ success: false, message: "Database unavailable" });
+    }
+
+    const childName = String(req.body?.childName || "").trim();
+    const parentName = String(req.body?.parentName || "").trim();
+    const phone = String(req.body?.phone || "").replace(/\D/g, "").trim();
+    const age = Number(req.body?.age || 0) || 0;
+    const department = String(req.body?.department || "Therapy Session").trim();
+    const therapist = String(req.body?.therapist || "").trim();
+    const date = String(req.body?.date || "").trim();
+    const time = String(req.body?.time || "").trim();
+    const fee = Math.max(0, Number(req.body?.fee || 0) || 0);
+    const paymentStatus = String(req.body?.paymentStatus || "completed").trim().toLowerCase();
+    const paymentMethod = String(req.body?.paymentMethod || "cash").trim().toLowerCase();
+    const problem = String(req.body?.problem || "Walk-in / Urgent Booking").trim();
+
+    if (!childName || !/^\d{10}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
+      return res.status(400).json({
+        success: false,
+        message: "childName, valid 10-digit phone, date (YYYY-MM-DD), and time (HH:mm) are required",
+      });
+    }
+
+    // Double-booking guard
+    const normT = (n) =>
+      String(n || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const existingAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        appointmentTime: time,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    const conflict = existingAppts.find((a) => {
+      if (!targetNorm) return true;
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      return !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm);
+    });
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Slot ${date} ${time} (${therapist || "Therapist"}) is already booked for ${conflict.childName || "another child"}.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const bookingId = `WLK-${Date.now().toString(36).toUpperCase()}`;
+    const isPaid = paymentStatus === "completed" || paymentStatus === "paid";
+
+    const webhookDoc = {
+      bookingId,
+      childName,
+      parentName,
+      phone,
+      phoneNumber: phone,
+      age,
+      firstSession: true,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      appointmentSlot: `${date} ${time}`,
+      problem,
+      status: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      paymentMethod,
+      fee,
+      totalAmount: fee,
+      paidOnlineAmount: isPaid ? fee : 0,
+      offlineDueAmount: isPaid ? 0 : fee,
+      totalSessions: 1,
+      sessions: [
+        {
+          date,
+          time,
+          department,
+          therapist: therapist || undefined,
+          completed: false,
+        },
+      ],
+      source: "admin_urgent_walkin",
+      auditLog: [
+        {
+          action: "urgent_walkin_created",
+          detail: `Urgent/Walk-in slot booked for ${date} ${time} (${paymentMethod.toUpperCase()})`,
+          at: nowIso,
+        },
+      ],
+      receivedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const insertRes = await db.collection("walkinbookings").insertOne(webhookDoc);
+
+    await db.collection("appointments").insertOne({
+      bookingId,
+      childName,
+      parentName,
+      phoneNumber: phone,
+      phone,
+      age,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      bookingStatus: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      fee,
+      source: "admin_urgent_walkin",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: { ...webhookDoc, _id: insertRes.insertedId, id: insertRes.insertedId.toString() },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 
 adminRouter.delete("/availability/holidays/:date", async (req, res, next) => {
   try {
@@ -2390,6 +4710,454 @@ adminRouter.get("/availability/free-slots", async (req, res, next) => {
       }));
 
     res.json({ success: true, closed: false, dayOfWeek, slots: finalSlots });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Daily Slot Board (Booked vs Free Slots by Date & Time) ──────────────────
+adminRouter.get("/availability/daily-board", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const date = String(req.query.date || "").trim();
+    const timeFilter = String(req.query.time || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({ success: false, message: "Valid YYYY-MM-DD date is required" });
+    }
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.json({ success: true, closed: false, candidateTimes: [], therapists: [], summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 } });
+    }
+
+    const holiday = await db.collection("clinicholidays").findOne({
+      date,
+      isActive: { $ne: false },
+    });
+    if (holiday) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic closed: ${holiday.reason || holiday.title || "Holiday"}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const [yy, mm, dd] = date.split("-").map(Number);
+    const dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+    const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const dayOfWeek = dayNames[dt.getUTCDay()];
+
+    const timingDoc = await db.collection("clinictimings").findOne({
+      clinicKey: "clinic",
+      dayOfWeek,
+    });
+    const isOpen = timingDoc ? timingDoc.isOpen !== false : dayOfWeek !== "Sunday";
+    if (!isOpen) {
+      return res.json({
+        success: true,
+        closed: true,
+        reason: `Clinic is closed on ${dayOfWeek}`,
+        candidateTimes: [],
+        therapists: [],
+        summary: { totalBooked: 0, totalFree: 0, totalSlots: 0 },
+      });
+    }
+
+    const startStr = timingDoc?.startTime || "10:00";
+    const endStr = timingDoc?.endTime || (dayOfWeek === "Saturday" ? "15:00" : "17:00");
+    const duration = Number(timingDoc?.slotDurationMinutes || 45);
+    const lunchStartStr = timingDoc?.lunchStart || "13:00";
+    const lunchEndStr = timingDoc?.lunchEnd || "13:30";
+
+    const toMins = (t) => {
+      const [h, m] = String(t || "").split(":").map(Number);
+      return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : -1;
+    };
+    const toHHMM = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+    const startM = toMins(startStr);
+    const endM = toMins(endStr);
+    const lStartM = timingDoc && timingDoc.lunchStart === null ? -1 : toMins(lunchStartStr);
+    const lEndM = timingDoc && timingDoc.lunchEnd === null ? -1 : toMins(lunchEndStr);
+
+    const candidateTimes = [];
+    let cur = startM;
+    while (cur + duration <= endM) {
+      if (lStartM !== -1 && lEndM !== -1 && cur < lEndM && cur + duration > lStartM) {
+        cur = lEndM;
+        continue;
+      }
+      candidateTimes.push(toHHMM(cur));
+      cur += duration;
+    }
+
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    const istTimeParts = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+      timeZone: "Asia/Kolkata",
+    }).format(new Date());
+    const [istH, istM] = istTimeParts.split(":").map(Number);
+    const nowMinsIST = istH * 60 + istM;
+
+    const normT = (name) =>
+      String(name || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+
+    const activeTherapists = await db
+      .collection("therapists")
+      .find({ isActive: { $ne: false } })
+      .sort({ name: 1 })
+      .toArray();
+
+    const activeAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    // Also pull confirmed bookings & individual sessions for this date from webhookmessages and walkinbookings
+    const confirmedWebhooks = await db
+      .collection("webhookmessages")
+      .find({
+        source: { $ne: "admin_urgent_walkin" },
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+        $or: [
+          { appointmentDate: date },
+          { "sessions.date": date },
+          { appointmentSlot: { $regex: date } },
+          { "rawData.appointmentDate": date },
+          { "rawData.appointment_date": date },
+          { "rawData.date": date },
+        ],
+      })
+      .toArray();
+
+    const walkinDocs = await db
+      .collection("walkinbookings")
+      .find({
+        appointmentDate: date,
+        status: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .toArray();
+
+    const normalizedBookings = [];
+    const seenBookingKey = new Set();
+    const pushBooking = (b) => {
+      const bTime = String(b.time || "").trim();
+      if (!bTime) return;
+      if (timeFilter && bTime !== timeFilter) return;
+      const key = `${normT(b.therapist)}__${bTime}__${String(b.childName || "").trim().toLowerCase()}`;
+      if (seenBookingKey.has(key)) return;
+      seenBookingKey.add(key);
+      normalizedBookings.push(b);
+    };
+
+    for (const a of activeAppts) {
+      pushBooking({
+        time: a.appointmentTime || "",
+        childName: a.childName || a.patientName || "Booked",
+        parentName: a.parentName || "",
+        phone: a.phoneNumber || a.phone || "",
+        therapist: a.therapistName || a.assignedTherapist || "",
+        department: a.department || a.service || "",
+        bookingStatus: a.bookingStatus || "confirmed",
+        paymentStatus: a.paymentStatus || "pending",
+        bookingId: a.bookingId || "",
+        source: a.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      });
+    }
+
+    for (const w of confirmedWebhooks) {
+      const wSessions = Array.isArray(w.sessions) ? w.sessions : [];
+      const matchingSessions = wSessions.filter((s) => String(s?.date || "").trim() === date);
+      if (matchingSessions.length > 0) {
+        for (const s of matchingSessions) {
+          pushBooking({
+            time: s.time || w.appointmentTime || "",
+            childName: w.childName || w.rawData?.childName || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: s.therapist || w.therapistName || w.assignedTherapist || "",
+            department: s.department || w.department || w.service || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      } else {
+        const fallbackDate =
+          String(w.appointmentDate || w.rawData?.appointmentDate || w.rawData?.appointment_date || w.rawData?.date || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{4}-\d{2}-\d{2}/)?.[0] || "");
+        const fallbackTime =
+          String(w.appointmentTime || w.rawData?.appointmentTime || w.rawData?.appointment_time || w.rawData?.time || "").trim() ||
+          (String(w.appointmentSlot || "").match(/\d{2}:\d{2}/)?.[0] || "");
+        if (fallbackDate === date) {
+          pushBooking({
+            time: fallbackTime,
+            childName: w.childName || w.rawData?.childName || w.rawData?.name || "Booked",
+            parentName: w.parentName || w.rawData?.parentName || "",
+            phone: w.phone || w.phoneNumber || w.rawData?.phone || "",
+            therapist: w.therapistName || w.assignedTherapist || w.rawData?.therapistName || "",
+            department: w.department || w.service || w.rawData?.department || "",
+            bookingStatus: w.status || "confirmed",
+            paymentStatus: w.paymentStatus || "pending",
+            bookingId: w.bookingId || "",
+            source: "WhatsApp",
+          });
+        }
+      }
+    }
+
+    for (const wk of walkinDocs) {
+      pushBooking({
+        time: wk.appointmentTime || "",
+        childName: wk.childName || "Walk-in Child",
+        parentName: wk.parentName || "",
+        phone: wk.phone || wk.phoneNumber || "",
+        therapist: wk.therapistName || wk.assignedTherapist || "",
+        department: wk.department || wk.service || "",
+        bookingStatus: wk.status || "confirmed",
+        paymentStatus: wk.paymentStatus || "pending",
+        bookingId: wk.bookingId || "",
+        source: "Walk-in",
+      });
+    }
+
+    normalizedBookings.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+
+    const filteredTimes = timeFilter
+      ? candidateTimes.filter((t) => t === timeFilter)
+      : candidateTimes;
+
+    let totalBooked = 0;
+    let totalFree = 0;
+
+    const therapistRows = activeTherapists.map((th) => {
+      const thName = th.name || th.therapistName || "Therapist";
+      const thNorm = normT(thName);
+      const thDept = th.department || th.specialization || "Therapy";
+      const thDeptNorm = String(thDept).trim().toLowerCase();
+
+      const slots = filteredTimes.map((t) => {
+        const isPast = date < todayIST || (date === todayIST && toMins(t) <= nowMinsIST);
+        const matchedAppt = normalizedBookings.find((a) => {
+          const aTime = String(a.time || "").trim();
+          if (aTime !== t) return false;
+          const aNorm = normT(a.therapist);
+          if (aNorm) {
+            return aNorm === thNorm || aNorm.includes(thNorm) || thNorm.includes(aNorm);
+          }
+          const aDept = String(a.department || "").trim().toLowerCase();
+          return Boolean(aDept && thDeptNorm && (aDept.includes(thDeptNorm) || thDeptNorm.includes(aDept)));
+        });
+
+        if (matchedAppt) {
+          totalBooked += 1;
+          return {
+            time: t,
+            status: "booked",
+            booking: matchedAppt,
+          };
+        }
+        if (isPast) {
+          return { time: t, status: "past", booking: null };
+        }
+        totalFree += 1;
+        return { time: t, status: "free", booking: null };
+      });
+
+      return {
+        id: String(th._id),
+        name: thName,
+        department: thDept,
+        slots,
+      };
+    });
+
+    // Also fetch upcoming confirmed bookings (from todayIST onwards) so admin sees all upcoming child bookings
+    const upcomingRaw = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: { $gte: todayIST },
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending", "no_show", "no-show"] },
+      })
+      .sort({ appointmentDate: 1, appointmentTime: 1 })
+      .limit(30)
+      .toArray();
+
+    const upcomingBooked = upcomingRaw.map((u) => ({
+      date: u.appointmentDate || "",
+      time: u.appointmentTime || "",
+      childName: u.childName || u.patientName || "Booked",
+      phone: u.phoneNumber || u.phone || "",
+      therapist: u.therapistName || u.assignedTherapist || "",
+      department: u.department || u.service || "",
+      source: u.source === "admin_urgent_walkin" ? "Walk-in" : "WhatsApp",
+      paymentStatus: u.paymentStatus || "pending",
+    }));
+
+    res.json({
+      success: true,
+      closed: false,
+      date,
+      dayOfWeek,
+      candidateTimes,
+      therapists: therapistRows,
+      bookedList: normalizedBookings,
+      upcomingBooked,
+      summary: {
+        totalBooked: Math.max(totalBooked, normalizedBookings.length),
+        totalFree,
+        totalSlots: Math.max(totalBooked, normalizedBookings.length) + totalFree,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── Urgent / Walk-in Booking Creation (Locks Slot Immediately) ───────────────
+adminRouter.post("/webhook/urgent-booking", async (req, res, next) => {
+  try {
+    await connectMongoDb();
+    const db = isMongoConnected() ? getMongoDb() : null;
+    if (!db) {
+      return res.status(503).json({ success: false, message: "Database unavailable" });
+    }
+
+    const childName = String(req.body?.childName || "").trim();
+    const parentName = String(req.body?.parentName || "").trim();
+    const phone = String(req.body?.phone || "").replace(/\D/g, "").trim();
+    const age = Number(req.body?.age || 0) || 0;
+    const department = String(req.body?.department || "Therapy Session").trim();
+    const therapist = String(req.body?.therapist || "").trim();
+    const date = String(req.body?.date || "").trim();
+    const time = String(req.body?.time || "").trim();
+    const fee = Math.max(0, Number(req.body?.fee || 0) || 0);
+    const paymentStatus = String(req.body?.paymentStatus || "completed").trim().toLowerCase();
+    const paymentMethod = String(req.body?.paymentMethod || "cash").trim().toLowerCase();
+    const problem = String(req.body?.problem || "Walk-in / Urgent Booking").trim();
+
+    if (!childName || !/^\d{10}$/.test(phone) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
+      return res.status(400).json({
+        success: false,
+        message: "childName, valid 10-digit phone, date (YYYY-MM-DD), and time (HH:mm) are required",
+      });
+    }
+
+    // Double-booking guard
+    const normT = (n) =>
+      String(n || "")
+        .replace(/^(dr\.|mr\.|ms\.|mrs\.)\s*/i, "")
+        .trim()
+        .toLowerCase();
+    const targetNorm = normT(therapist);
+    const existingAppts = await db
+      .collection("appointments")
+      .find({
+        appointmentDate: date,
+        appointmentTime: time,
+        bookingStatus: { $nin: ["cancelled", "rejected", "pending_payment", "pending"] },
+      })
+      .toArray();
+    const conflict = existingAppts.find((a) => {
+      if (!targetNorm) return true;
+      const aNorm = normT(a.therapistName || a.assignedTherapist);
+      return !aNorm || aNorm === targetNorm || aNorm.includes(targetNorm) || targetNorm.includes(aNorm);
+    });
+    if (conflict) {
+      return res.status(409).json({
+        success: false,
+        message: `Slot ${date} ${time} (${therapist || "Therapist"}) is already booked for ${conflict.childName || "another child"}.`,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const bookingId = `WLK-${Date.now().toString(36).toUpperCase()}`;
+    const isPaid = paymentStatus === "completed" || paymentStatus === "paid";
+
+    const webhookDoc = {
+      bookingId,
+      childName,
+      parentName,
+      phone,
+      phoneNumber: phone,
+      age,
+      firstSession: true,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      appointmentSlot: `${date} ${time}`,
+      problem,
+      status: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      paymentMethod,
+      fee,
+      totalAmount: fee,
+      paidOnlineAmount: isPaid ? fee : 0,
+      offlineDueAmount: isPaid ? 0 : fee,
+      totalSessions: 1,
+      sessions: [
+        {
+          date,
+          time,
+          department,
+          therapist: therapist || undefined,
+          completed: false,
+        },
+      ],
+      source: "admin_urgent_walkin",
+      auditLog: [
+        {
+          action: "urgent_walkin_created",
+          detail: `Urgent/Walk-in slot booked for ${date} ${time} (${paymentMethod.toUpperCase()})`,
+          at: nowIso,
+        },
+      ],
+      receivedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const insertRes = await db.collection("walkinbookings").insertOne(webhookDoc);
+
+    await db.collection("appointments").insertOne({
+      bookingId,
+      childName,
+      parentName,
+      phoneNumber: phone,
+      phone,
+      age,
+      department,
+      service: department,
+      therapistName: therapist,
+      assignedTherapist: therapist,
+      appointmentDate: date,
+      appointmentTime: time,
+      bookingStatus: "confirmed",
+      paymentStatus: isPaid ? "completed" : "pending",
+      fee,
+      source: "admin_urgent_walkin",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: { ...webhookDoc, _id: insertRes.insertedId, id: insertRes.insertedId.toString() },
+    });
   } catch (error) {
     next(error);
   }

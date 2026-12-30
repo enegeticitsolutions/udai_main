@@ -51,6 +51,7 @@ import AppointmentsPage from "./components/AppointmentsPage";
 import WhatsAppBookingsPage from "./components/WhatsAppBookingsPage";
 import WhatsAppMessagesPage from "./components/WhatsAppMessagesPage";
 import CouponsPage from "./components/CouponsPage";
+import WalkinBookingsPage from "./components/WalkinBookingsPage";
 import AvailabilityManagerPage, { getTherapistShiftWindow } from "./components/AvailabilityManagerPage";
 import ClinicTimingsPanel from "./components/ClinicTimingsPanel";
 import HolidayLeaveManagerPanel from "./components/HolidayLeaveManagerPanel";
@@ -85,6 +86,7 @@ const roleSections = {
     "Admin Management",
     // "WhatsApp Appointments",
     "Booked Appointment",
+    "Walk-in Bookings",
     "Orders / Purchases",
     "Corporate Inquiries",
     "Donations",
@@ -110,6 +112,7 @@ const roleSections = {
     "Dashboard",
     // "WhatsApp Appointments",
     "Booked Appointment",
+    "Walk-in Bookings",
     "Orders / Purchases",
     "Corporate Inquiries",
     "Donations",
@@ -134,6 +137,7 @@ const roleSections = {
   editor: [
     // "WhatsApp Appointments",
     "Booked Appointment",
+    "Walk-in Bookings",
     "Corporate Inquiries",
     "Therapist Management",
     "Availability Manager",
@@ -2167,6 +2171,8 @@ export default function App() {
       //   return <WhatsAppBookingsPage bookings={whatsappBookings} />;
       case "Booked Appointment":
         return <WhatsAppMessagesPage />;
+      case "Walk-in Bookings":
+        return <WalkinBookingsPage />;
       case "Coupons":
         return <CouponsPage />;
       case "Subscribe":

@@ -233,8 +233,23 @@ export default function WhatsAppMessagesPage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [departmentFilter, setDepartmentFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("All");
+  const [dateFilter, setDateFilter] = useState("");
+  const [timeFilter, setTimeFilter] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
+
+  // Daily Slot Board & Urgent Walk-in Booking state
+  const getIstDateOffset = (days = 0) => {
+    const d = new Date(Date.now() + days * 86400000);
+    return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(d);
+  };
+  const [slotBoardOpen, setSlotBoardOpen] = useState(false);
+  const [slotBoardDate, setSlotBoardDate] = useState(() => getIstDateOffset(0));
+  const [slotBoardTime, setSlotBoardTime] = useState("");
+  const [slotBoardData, setSlotBoardData] = useState(null);
+  const [slotBoardLoading, setSlotBoardLoading] = useState(false);
+  const [urgentModal, setUrgentModal] = useState(null);
+  const [urgentSaving, setUrgentSaving] = useState(false);
 
   // Reschedule form state
   const [rescheduleDate, setRescheduleDate] = useState("");
@@ -519,6 +534,28 @@ export default function WhatsAppMessagesPage() {
     }
   };
 
+  // 1d. Delete Test / Duplicate Record
+  const handleDeleteRecord = async (msg) => {
+    setOpenMenuId(null);
+    const targetId = msg._id || msg.id;
+    if (!targetId) return;
+    const label = msg.childName || msg.phone || "this record";
+    if (!window.confirm(`Permanently delete booking record for "${label}"? This will also free its slot.`)) return;
+    try {
+      setIsUpdating(true);
+      const res = await fetch(`/api/admin/webhook/messages/${targetId}`, { method: "DELETE" });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.success) throw new Error(json?.message || "Failed to delete record");
+      setMessages((prev) => prev.filter((m) => (m._id || m.id) !== targetId));
+      if (detailsItem && (detailsItem._id || detailsItem.id) === targetId) setDetailsItem(null);
+      showToast("Record deleted successfully! 🗑️");
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
   // 2. Reschedule handler (supports both full booking & individual session index)
   const handleOpenReschedule = (msg, sessionIdx = null) => {
     const raw = msg.rawData || {};
@@ -707,11 +744,42 @@ export default function WhatsAppMessagesPage() {
       const dept = normalizeDepartmentDisplay(rawService);
 
       const q = searchQuery.toLowerCase().trim();
+      const therapistName = field("therapistName", "assignedTherapist", "doctor");
+      const primaryDate = field("appointmentDate", "appointment_date", "date");
+      const primaryTime = field("appointmentTime", "appointment_time", "time");
+      const slotStr = field("appointmentSlot", "appointment_slot", "schedule");
+      const sessionsArr = Array.isArray(msg.sessions) ? msg.sessions : Array.isArray(raw.sessions) ? raw.sessions : [];
+
+      const dateTimePairs = [];
+      if (primaryDate || primaryTime) {
+        dateTimePairs.push({ date: primaryDate, time: primaryTime });
+      }
+      if (slotStr) {
+        const mDate = slotStr.match(/\d{4}-\d{2}-\d{2}/)?.[0] || "";
+        const mTime = slotStr.match(/\d{2}:\d{2}/)?.[0] || "";
+        if (mDate || mTime) dateTimePairs.push({ date: mDate, time: mTime });
+      }
+      for (const s of sessionsArr) {
+        if (s?.date || s?.time) {
+          dateTimePairs.push({ date: String(s.date || ""), time: String(s.time || "") });
+        }
+      }
+
+      const sessionSearchText = sessionsArr
+        .map((s) => `${s?.date || ""} ${s?.time || ""} ${s?.therapist || ""} ${s?.department || ""}`)
+        .join(" ")
+        .toLowerCase();
+
       const matchesSearch =
         !q ||
         childName.toLowerCase().includes(q) ||
         phone.toLowerCase().includes(q) ||
-        dept.toLowerCase().includes(q);
+        dept.toLowerCase().includes(q) ||
+        therapistName.toLowerCase().includes(q) ||
+        slotStr.toLowerCase().includes(q) ||
+        primaryDate.toLowerCase().includes(q) ||
+        primaryTime.toLowerCase().includes(q) ||
+        sessionSearchText.includes(q);
 
       const matchesDept =
         departmentFilter === "All" ||
@@ -724,14 +792,110 @@ export default function WhatsAppMessagesPage() {
         (statusFilter === "pending" && rawStatus.includes("pend")) ||
         (statusFilter === "cancelled" && rawStatus.includes("cancel"));
 
-      return matchesSearch && matchesDept && matchesStatus;
+      const matchesDateAndTime =
+        (!dateFilter && !timeFilter) ||
+        dateTimePairs.some((p) => {
+          const dOk = !dateFilter || p.date === dateFilter;
+          const tOk = !timeFilter || p.time === timeFilter;
+          return dOk && tOk;
+        });
+
+      return matchesSearch && matchesDept && matchesStatus && matchesDateAndTime;
     });
-  }, [messages, searchQuery, departmentFilter, statusFilter]);
+  }, [messages, searchQuery, departmentFilter, statusFilter, dateFilter, timeFilter]);
+
+  const availableTimeFilterOptions = useMemo(() => {
+    const set = new Set(["10:00", "10:45", "11:30", "12:15", "13:30", "14:15", "15:00", "15:45", "16:30"]);
+    for (const m of messages) {
+      if (m.appointmentTime) set.add(String(m.appointmentTime).trim());
+      if (Array.isArray(m.sessions)) {
+        for (const s of m.sessions) {
+          if (s?.time) set.add(String(s.time).trim());
+        }
+      }
+    }
+    return Array.from(set).filter((t) => /^\d{2}:\d{2}$/.test(t)).sort();
+  }, [messages]);
+
+  const fetchDailySlotBoard = async (targetDate, targetTime = "") => {
+    if (!targetDate) return;
+    setSlotBoardLoading(true);
+    try {
+      const qs = new URLSearchParams({ date: targetDate });
+      if (targetTime) qs.set("time", targetTime);
+      const res = await fetch(`/api/admin/availability/daily-board?${qs.toString()}`);
+      const json = await res.json();
+      if (json.success) {
+        setSlotBoardData(json);
+      } else {
+        setSlotBoardData({ closed: false, therapists: [], candidateTimes: [], summary: { totalBooked: 0, totalFree: 0 }, error: json.message });
+      }
+    } catch {
+      setSlotBoardData({ closed: false, therapists: [], candidateTimes: [], summary: { totalBooked: 0, totalFree: 0 }, error: "Failed to load slot board" });
+    } finally {
+      setSlotBoardLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (slotBoardOpen) {
+      fetchDailySlotBoard(slotBoardDate, slotBoardTime);
+    }
+  }, [slotBoardOpen, slotBoardDate, slotBoardTime]);
+
+  const openUrgentBookingModal = (preset = {}) => {
+    setUrgentModal({
+      childName: "",
+      parentName: "",
+      phone: "",
+      age: "",
+      date: preset.date || dateFilter || getIstDateOffset(0),
+      time: preset.time || timeFilter || "10:00",
+      therapist: preset.therapist || (activeTherapists[0]?.name || ""),
+      department: preset.department || "Speech Therapy",
+      fee: "800",
+      paymentStatus: "completed",
+      paymentMethod: "cash",
+      problem: "Walk-in / Urgent Slot",
+    });
+  };
+
+  const handleSaveUrgentBooking = async (e) => {
+    e.preventDefault();
+    const cleanPhone = String(urgentModal?.phone || "").replace(/\D/g, "");
+    if (!urgentModal?.childName?.trim() || !/^\d{10}$/.test(cleanPhone)) {
+      showToast("Please enter Child Name and a valid 10-digit Parent Phone");
+      return;
+    }
+    setUrgentSaving(true);
+    try {
+      const res = await fetch("/api/admin/webhook/urgent-booking", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(urgentModal),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        showToast(json.message || "Failed to book urgent slot");
+        return;
+      }
+      showToast(`⚡ Urgent slot booked for ${urgentModal.childName} (${urgentModal.date} ${urgentModal.time})`);
+      setUrgentModal(null);
+      await fetchMessages();
+      if (slotBoardOpen) {
+        fetchDailySlotBoard(slotBoardDate, slotBoardTime);
+      }
+    } catch {
+      showToast("Error saving urgent booking");
+    } finally {
+      setUrgentSaving(false);
+    }
+  };
 
   // Reset to page 1 when filters change
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, departmentFilter, statusFilter, pageSize]);
+  }, [searchQuery, departmentFilter, statusFilter, dateFilter, timeFilter, pageSize]);
 
   const totalPages = Math.max(1, Math.ceil(filteredMessages.length / pageSize));
   const safePage = Math.min(currentPage, totalPages);
@@ -965,6 +1129,36 @@ export default function WhatsAppMessagesPage() {
             {error ? "Disconnected" : "Live"}
           </span>
           <button
+            onClick={() => setSlotBoardOpen(true)}
+            style={{
+              padding: "5px 12px",
+              borderRadius: 8,
+              border: "1px solid #bfdbfe",
+              background: "#eff6ff",
+              cursor: "pointer",
+              fontSize: 12,
+              fontWeight: 600,
+              color: "#1d4ed8",
+            }}
+          >
+            📅 Daily Slot Board
+          </button>
+          <button
+            onClick={() => openUrgentBookingModal()}
+            style={{
+              padding: "5px 12px",
+              borderRadius: 8,
+              border: "none",
+              background: "#059669",
+              cursor: "pointer",
+              fontSize: 12,
+              fontWeight: 600,
+              color: "#fff",
+            }}
+          >
+            ⚡ Urgent / Walk-in
+          </button>
+          <button
             onClick={fetchMessages}
             style={{
               padding: "5px 12px",
@@ -1049,10 +1243,10 @@ export default function WhatsAppMessagesPage() {
       </div>
 
       {/* ── Search & Filter Controls ──────────────────────── */}
-      <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap", alignItems: "center" }}>
+      <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap", alignItems: "center" }}>
         <input
           type="text"
-          placeholder="Search child, phone, department..."
+          placeholder="Search child, phone, date (2026-12-30), time (10:00), therapist..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           style={{
@@ -1060,7 +1254,7 @@ export default function WhatsAppMessagesPage() {
             borderRadius: 8,
             border: "1px solid #cbd5e1",
             fontSize: 12.5,
-            minWidth: 200,
+            minWidth: 220,
             flex: 1,
           }}
         />
@@ -1119,6 +1313,92 @@ export default function WhatsAppMessagesPage() {
           <option value={25}>25 / page</option>
           <option value={50}>50 / page</option>
         </select>
+      </div>
+
+      {/* ── Date & Time Filter Bar ──────────────────────── */}
+      <div style={{ display: "flex", gap: 6, marginBottom: 12, flexWrap: "wrap", alignItems: "center", background: "#f8fafc", padding: "8px 10px", borderRadius: 10, border: "1px solid #e2e8f0" }}>
+        <span style={{ fontSize: 11.5, fontWeight: 700, color: "#475569", marginRight: 2 }}>📅 Date &amp; Time:</span>
+        {[
+          { label: "All Dates", val: "" },
+          { label: "Today", val: getIstDateOffset(0) },
+          { label: "Tomorrow", val: getIstDateOffset(1) },
+        ].map((btn) => {
+          const active = dateFilter === btn.val;
+          return (
+            <button
+              key={btn.label}
+              type="button"
+              onClick={() => setDateFilter(btn.val)}
+              style={{
+                padding: "5px 10px",
+                borderRadius: 7,
+                border: active ? "1px solid #2563eb" : "1px solid #cbd5e1",
+                background: active ? "#2563eb" : "#fff",
+                color: active ? "#fff" : "#334155",
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              {btn.label}
+            </button>
+          );
+        })}
+        <input
+          type="date"
+          value={dateFilter}
+          onChange={(e) => setDateFilter(e.target.value)}
+          style={{
+            padding: "4px 8px",
+            borderRadius: 7,
+            border: "1px solid #cbd5e1",
+            fontSize: 12,
+            background: "#fff",
+          }}
+        />
+        <select
+          value={timeFilter}
+          onChange={(e) => setTimeFilter(e.target.value)}
+          style={{
+            padding: "5px 8px",
+            borderRadius: 7,
+            border: "1px solid #cbd5e1",
+            fontSize: 12,
+            background: "#fff",
+            cursor: "pointer",
+          }}
+        >
+          <option value="">All Times</option>
+          {availableTimeFilterOptions.map((t) => (
+            <option key={t} value={t}>
+              🕒 {t}
+            </option>
+          ))}
+        </select>
+        {(dateFilter || timeFilter) && (
+          <button
+            type="button"
+            onClick={() => {
+              setDateFilter("");
+              setTimeFilter("");
+            }}
+            style={{
+              padding: "4px 9px",
+              borderRadius: 7,
+              border: "1px solid #fecaca",
+              background: "#fef2f2",
+              color: "#dc2626",
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            ✕ Clear
+          </button>
+        )}
+        <span style={{ marginLeft: "auto", fontSize: 11.5, fontWeight: 600, color: "#475569" }}>
+          Showing {filteredMessages.length} booking{filteredMessages.length === 1 ? "" : "s"}
+        </span>
       </div>
 
       {/* ── Table ────────────────────────────────────────── */}
@@ -1691,6 +1971,17 @@ export default function WhatsAppMessagesPage() {
                             onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
                           >
                             <span style={{ fontSize: 14 }}>❌</span> Cancel Appointment
+                          </button>
+
+                          {/* Delete Record */}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteRecord(msg)}
+                            style={{ ...menuItemStyle, color: "#991b1b" }}
+                            onMouseEnter={(e) => (e.currentTarget.style.background = "#fef2f2")}
+                            onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                          >
+                            <span style={{ fontSize: 14 }}>🗑️</span> Delete Record
                           </button>
                         </div>
                       )}
@@ -2311,6 +2602,402 @@ export default function WhatsAppMessagesPage() {
                 Close
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Daily Slot Board Modal (Free & Booked Slots by Date & Time) ── */}
+      {slotBoardOpen && (
+        <div style={modalOverlayStyle} onClick={() => setSlotBoardOpen(false)}>
+          <div style={{ ...modalBoxStyle, maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#0f172a" }}>
+                  📅 Daily Slot Board (Booked vs Free Slots)
+                </h3>
+                <p style={{ margin: "3px 0 0", fontSize: 12, color: "#64748b" }}>
+                  Click any green Free slot to instantly create an Urgent / Walk-in booking.
+                </p>
+              </div>
+              <button type="button" onClick={() => setSlotBoardOpen(false)} style={closeBtnStyle}>✕</button>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 14, background: "#f8fafc", padding: 10, borderRadius: 10, border: "1px solid #e2e8f0" }}>
+              {[
+                { label: "Today", val: getIstDateOffset(0) },
+                { label: "Tomorrow", val: getIstDateOffset(1) },
+              ].map((b) => (
+                <button
+                  key={b.label}
+                  type="button"
+                  onClick={() => setSlotBoardDate(b.val)}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: 7,
+                    border: slotBoardDate === b.val ? "1px solid #2563eb" : "1px solid #cbd5e1",
+                    background: slotBoardDate === b.val ? "#2563eb" : "#fff",
+                    color: slotBoardDate === b.val ? "#fff" : "#334155",
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  {b.label}
+                </button>
+              ))}
+              <input
+                type="date"
+                value={slotBoardDate}
+                onChange={(e) => setSlotBoardDate(e.target.value)}
+                style={{ padding: "5px 9px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12, background: "#fff" }}
+              />
+              <select
+                value={slotBoardTime}
+                onChange={(e) => setSlotBoardTime(e.target.value)}
+                style={{ padding: "6px 9px", borderRadius: 7, border: "1px solid #cbd5e1", fontSize: 12, background: "#fff" }}
+              >
+                <option value="">All Time Slots</option>
+                {(slotBoardData?.candidateTimes || availableTimeFilterOptions).map((t) => (
+                  <option key={t} value={t}>🕒 {t}</option>
+                ))}
+              </select>
+              {slotBoardData && !slotBoardData.closed && (
+                <div style={{ marginLeft: "auto", display: "flex", gap: 8, fontSize: 12, fontWeight: 700 }}>
+                  <span style={{ background: "#dcfce7", color: "#15803d", padding: "4px 10px", borderRadius: 999 }}>
+                    🟢 {slotBoardData.summary?.totalFree ?? 0} Free
+                  </span>
+                  <span style={{ background: "#fee2e2", color: "#b91c1c", padding: "4px 10px", borderRadius: 999 }}>
+                    🔴 {slotBoardData.summary?.totalBooked ?? 0} Booked
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {slotBoardLoading ? (
+              <div style={{ padding: 30, textAlign: "center", color: "#64748b", fontSize: 13 }}>Loading slots...</div>
+            ) : slotBoardData?.closed ? (
+              <div style={{ padding: 20, borderRadius: 10, background: "#fef2f2", border: "1px solid #fecaca", color: "#b91c1c", fontWeight: 600, textAlign: "center" }}>
+                🚫 {slotBoardData.reason || "Clinic closed on this date"}
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {/* ── Day-wise Booked Patients Summary Table ── */}
+                <div style={{ border: "1px solid #fecaca", borderRadius: 10, overflow: "hidden", background: "#fff" }}>
+                  <div style={{ background: "#fef2f2", padding: "8px 12px", borderBottom: "1px solid #fecaca", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ fontWeight: 700, fontSize: 13, color: "#991b1b" }}>
+                      📋 Confirmed Bookings on {slotBoardDate} ({slotBoardData?.dayOfWeek || ""})
+                    </span>
+                    <span style={{ fontSize: 11.5, fontWeight: 700, color: "#b91c1c" }}>
+                      {(slotBoardData?.bookedList || []).length} Booked
+                    </span>
+                  </div>
+                  {(slotBoardData?.bookedList || []).length === 0 ? (
+                    <div style={{ padding: "12px 14px", fontSize: 12.5, color: "#64748b" }}>
+                      No confirmed bookings on {slotBoardDate}{slotBoardTime ? ` at ${slotBoardTime}` : ""}.
+                      {(slotBoardData?.upcomingBooked || []).length > 0 && (
+                        <div style={{ marginTop: 10 }}>
+                          <div style={{ fontWeight: 700, fontSize: 12, color: "#0f172a", marginBottom: 6 }}>
+                            📅 Upcoming Confirmed Bookings (Click any date to inspect slots):
+                          </div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {slotBoardData.upcomingBooked.slice(0, 12).map((ub, i) => (
+                              <button
+                                key={`${ub.date}-${ub.time}-${i}`}
+                                type="button"
+                                onClick={() => setSlotBoardDate(ub.date)}
+                                style={{
+                                  padding: "4px 9px",
+                                  borderRadius: 7,
+                                  border: "1px solid #fecaca",
+                                  background: "#fff5f5",
+                                  color: "#991b1b",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                📅 {ub.date} {ub.time} • <b>{ub.childName}</b> ({ub.therapist || ub.department})
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ overflowX: "auto" }}>
+                      <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                        <thead>
+                          <tr style={{ background: "#fffafa", borderBottom: "1px solid #fee2e2", textAlign: "left", color: "#64748b", fontSize: 11, textTransform: "uppercase" }}>
+                            <th style={{ padding: "7px 10px" }}>Time</th>
+                            <th style={{ padding: "7px 10px" }}>Child Name</th>
+                            <th style={{ padding: "7px 10px" }}>Phone</th>
+                            <th style={{ padding: "7px 10px" }}>Therapist</th>
+                            <th style={{ padding: "7px 10px" }}>Department</th>
+                            <th style={{ padding: "7px 10px" }}>Source / Payment</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(slotBoardData?.bookedList || []).map((bk, idx) => (
+                            <tr key={`${bk.bookingId || idx}-${bk.time}`} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                              <td style={{ padding: "7px 10px", fontWeight: 700, color: "#b91c1c" }}>🕒 {bk.time}</td>
+                              <td style={{ padding: "7px 10px", fontWeight: 700, color: "#0f172a" }}>{bk.childName}</td>
+                              <td style={{ padding: "7px 10px", color: "#475569" }}>{bk.phone || "—"}</td>
+                              <td style={{ padding: "7px 10px", fontWeight: 600, color: "#334155" }}>{bk.therapist || "—"}</td>
+                              <td style={{ padding: "7px 10px", color: "#475569" }}>{bk.department || "—"}</td>
+                              <td style={{ padding: "7px 10px" }}>
+                                <span style={{ background: bk.source === "Walk-in" ? "#ecfdf5" : "#eff6ff", color: bk.source === "Walk-in" ? "#047857" : "#1d4ed8", padding: "2px 7px", borderRadius: 6, fontSize: 11, fontWeight: 600, marginRight: 6 }}>
+                                  {bk.source || "WhatsApp"}
+                                </span>
+                                <span style={{ fontSize: 11, fontWeight: 600, color: bk.paymentStatus === "completed" || bk.paymentStatus === "paid" ? "#15803d" : "#c2410c" }}>
+                                  {bk.paymentStatus || "pending"}
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* ── Therapist-wise Free vs Booked Grid ── */}
+                {(slotBoardData?.therapists || []).map((th) => (
+                  <div key={th.id} style={{ border: "1px solid #e2e8f0", borderRadius: 10, padding: 12, background: "#fff" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                      <div>
+                        <span style={{ fontWeight: 700, fontSize: 13.5, color: "#0f172a" }}>{th.name}</span>
+                        <span style={{ marginLeft: 8, fontSize: 11.5, color: "#64748b", background: "#f1f5f9", padding: "2px 8px", borderRadius: 6 }}>
+                          {th.department}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: 11.5, color: "#475569", fontWeight: 600 }}>
+                        {th.slots.filter((s) => s.status === "free").length} Free / {th.slots.filter((s) => s.status === "booked").length} Booked
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {th.slots.map((sl) => {
+                        if (sl.status === "free") {
+                          return (
+                            <button
+                              key={sl.time}
+                              type="button"
+                              onClick={() => openUrgentBookingModal({ date: slotBoardDate, time: sl.time, therapist: th.name, department: th.department })}
+                              title={`Click to book ${th.name} at ${sl.time}`}
+                              style={{
+                                padding: "5px 10px",
+                                borderRadius: 7,
+                                border: "1px solid #86efac",
+                                background: "#f0fdf4",
+                                color: "#15803d",
+                                fontSize: 12,
+                                fontWeight: 700,
+                                cursor: "pointer",
+                              }}
+                            >
+                              🟢 {sl.time} • Free
+                            </button>
+                          );
+                        }
+                        if (sl.status === "booked") {
+                          return (
+                            <span
+                              key={sl.time}
+                              title={`${sl.booking?.childName || "Booked"} (${sl.booking?.phone || ""})`}
+                              style={{
+                                padding: "5px 10px",
+                                borderRadius: 7,
+                                border: "1px solid #fecaca",
+                                background: "#fef2f2",
+                                color: "#b91c1c",
+                                fontSize: 12,
+                                fontWeight: 600,
+                              }}
+                            >
+                              🔴 {sl.time} • {sl.booking?.childName || "Booked"}
+                            </span>
+                          );
+                        }
+                        return (
+                          <span
+                            key={sl.time}
+                            style={{
+                              padding: "5px 10px",
+                              borderRadius: 7,
+                              border: "1px solid #e2e8f0",
+                              background: "#f8fafc",
+                              color: "#94a3b8",
+                              fontSize: 12,
+                            }}
+                          >
+                            {sl.time} (Past)
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ── Urgent / Walk-in Booking Modal ── */}
+      {urgentModal && (
+        <div style={modalOverlayStyle} onClick={() => setUrgentModal(null)}>
+          <div style={{ ...modalBoxStyle, maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+              <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#0f172a" }}>
+                ⚡ Urgent / Walk-in Slot Booking
+              </h3>
+              <button type="button" onClick={() => setUrgentModal(null)} style={closeBtnStyle}>✕</button>
+            </div>
+            <form onSubmit={handleSaveUrgentBooking} style={{ display: "grid", gap: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div>
+                  <label style={labelStyle}>Child Name *</label>
+                  <input
+                    required
+                    value={urgentModal.childName}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, childName: e.target.value })}
+                    placeholder="e.g. Aarav"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Parent Phone *</label>
+                  <input
+                    required
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
+                    pattern="\d{10}"
+                    title="Enter 10-digit mobile number"
+                    value={urgentModal.phone}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, phone: e.target.value.replace(/\D/g, "").slice(0, 10) })}
+                    placeholder="10-digit number (e.g. 9876543210)"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 100px", gap: 10 }}>
+                <div>
+                  <label style={labelStyle}>Parent Name</label>
+                  <input
+                    value={urgentModal.parentName}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, parentName: e.target.value })}
+                    placeholder="Optional"
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Age</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={urgentModal.age}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, age: e.target.value })}
+                    placeholder="Years"
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div>
+                  <label style={labelStyle}>Date *</label>
+                  <input
+                    type="date"
+                    required
+                    min={getIstDateOffset(0)}
+                    value={urgentModal.date}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, date: e.target.value })}
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Time Slot *</label>
+                  <input
+                    type="time"
+                    required
+                    value={urgentModal.time}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, time: e.target.value })}
+                    style={inputStyle}
+                  />
+                </div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div>
+                  <label style={labelStyle}>Therapist</label>
+                  <select
+                    value={urgentModal.therapist}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, therapist: e.target.value })}
+                    style={inputStyle}
+                  >
+                    <option value="">Any / Unassigned</option>
+                    {activeTherapists.map((t) => (
+                      <option key={t.name} value={t.name}>{t.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label style={labelStyle}>Department</label>
+                  <select
+                    value={urgentModal.department}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, department: e.target.value })}
+                    style={inputStyle}
+                  >
+                    <option value="Speech Therapy">Speech Therapy</option>
+                    <option value="OT">OT</option>
+                    <option value="Physiotherapy">Physiotherapy</option>
+                    <option value="Special Educator">Special Education</option>
+                    <option value="Child and Parental Counselling">Child &amp; Parental Counselling</option>
+                  </select>
+                </div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+                <div>
+                  <label style={labelStyle}>Fee (₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={urgentModal.fee}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, fee: e.target.value })}
+                    style={inputStyle}
+                  />
+                </div>
+                <div>
+                  <label style={labelStyle}>Payment Status</label>
+                  <select
+                    value={urgentModal.paymentStatus}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, paymentStatus: e.target.value })}
+                    style={inputStyle}
+                  >
+                    <option value="completed">Paid</option>
+                    <option value="pending">Pending</option>
+                  </select>
+                </div>
+                <div>
+                  <label style={labelStyle}>Mode</label>
+                  <select
+                    value={urgentModal.paymentMethod}
+                    onChange={(e) => setUrgentModal({ ...urgentModal, paymentMethod: e.target.value })}
+                    style={inputStyle}
+                  >
+                    <option value="cash">Cash</option>
+                    <option value="upi">UPI</option>
+                    <option value="online">Online</option>
+                  </select>
+                </div>
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 8 }}>
+                <button type="button" onClick={() => setUrgentModal(null)} style={cancelBtnStyle}>
+                  Cancel
+                </button>
+                <button type="submit" disabled={urgentSaving} style={{ ...primaryBtnStyle, background: "#059669" }}>
+                  {urgentSaving ? "Booking..." : "✓ Confirm & Lock Slot"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
